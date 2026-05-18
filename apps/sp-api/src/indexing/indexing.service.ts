@@ -2169,26 +2169,19 @@ export class IndexingService {
       return 0;
     }
 
-    await this.prisma.$transaction(
-      items.map((item) =>
-        this.prisma.librarySceneIndex.upsert({
-          where: {
-            stashSceneId: item.id,
-          },
+    await this.prisma.$transaction(async (tx) => {
+      for (const item of items) {
+        await tx.librarySceneIndex.upsert({
+          where: { stashSceneId: item.id },
           create: {
             stashSceneId: item.id,
             linkedStashId: item.activeCatalogSceneId,
-            linkedCatalogRefs: item.linkedCatalogRefs,
             title: item.title,
             description: item.description,
             imageUrl: item.imageUrl,
             studioId: item.studioId,
             studioName: item.studio,
             studioImageUrl: item.studioImageUrl,
-            performerIds: item.performerIds,
-            performerNames: item.performerNames,
-            tagIds: item.tagIds,
-            tagNames: item.tagNames,
             releaseDate: item.releaseDate,
             duration: item.duration,
             viewUrl: item.viewUrl,
@@ -2201,17 +2194,12 @@ export class IndexingService {
           },
           update: {
             linkedStashId: item.activeCatalogSceneId,
-            linkedCatalogRefs: item.linkedCatalogRefs,
             title: item.title,
             description: item.description,
             imageUrl: item.imageUrl,
             studioId: item.studioId,
             studioName: item.studio,
             studioImageUrl: item.studioImageUrl,
-            performerIds: item.performerIds,
-            performerNames: item.performerNames,
-            tagIds: item.tagIds,
-            tagNames: item.tagNames,
             releaseDate: item.releaseDate,
             duration: item.duration,
             viewUrl: item.viewUrl,
@@ -2222,9 +2210,22 @@ export class IndexingService {
             hasFavoriteTag: item.hasFavoriteTag,
             lastSyncedAt: syncedAt,
           },
-        }),
-      ),
-    );
+        });
+
+        // Array fields are applied via raw SQL so pg passes them as $N parameters
+        // rather than inlining literal values into the Prisma Wasm query plan cache.
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE "LibrarySceneIndex"
+          SET
+            "linkedCatalogRefs" = ${item.linkedCatalogRefs}::text[],
+            "performerIds"      = ${item.performerIds}::text[],
+            "performerNames"    = ${item.performerNames}::text[],
+            "tagIds"            = ${item.tagIds}::text[],
+            "tagNames"          = ${item.tagNames}::text[]
+          WHERE "stashSceneId" = ${item.id}
+        `);
+      }
+    });
 
     return items.length;
   }

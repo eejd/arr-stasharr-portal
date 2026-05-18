@@ -481,12 +481,64 @@ function createPrismaMock(config: {
       sceneIndexSummary,
       request,
       syncState,
-      $transaction: jest.fn(async (operations: TransactionOperation[]) =>
-        Promise.all(
-          operations.map((operation) =>
-            typeof operation === 'function' ? operation() : operation,
-          ),
-        ),
+      $transaction: jest.fn(
+        async (
+          arg:
+            | TransactionOperation[]
+            | ((tx: unknown) => Promise<unknown>),
+        ) => {
+          if (typeof arg === 'function') {
+            const mockTx = {
+              librarySceneIndex: {
+                upsert: jest.fn(
+                  async (args: {
+                    where: { stashSceneId: string };
+                    create: LibrarySceneIndexRow;
+                    update: LibrarySceneIndexRow;
+                  }) => {
+                    const stashSceneId = args.where.stashSceneId;
+                    const existing = librarySceneIndexStore.get(stashSceneId);
+                    const next = existing
+                      ? { ...existing, ...args.update, stashSceneId }
+                      : { ...args.create, stashSceneId };
+                    librarySceneIndexStore.set(stashSceneId, next);
+                    return next;
+                  },
+                ),
+              },
+              $executeRaw: jest.fn(async (sql: { values: unknown[] }) => {
+                const [
+                  linkedCatalogRefs,
+                  performerIds,
+                  performerNames,
+                  tagIds,
+                  tagNames,
+                  stashSceneId,
+                ] = sql.values;
+                const existing = librarySceneIndexStore.get(
+                  stashSceneId as string,
+                );
+                if (existing) {
+                  librarySceneIndexStore.set(stashSceneId as string, {
+                    ...existing,
+                    linkedCatalogRefs: linkedCatalogRefs as string[],
+                    performerIds: performerIds as string[],
+                    performerNames: performerNames as string[],
+                    tagIds: tagIds as string[],
+                    tagNames: tagNames as string[],
+                  });
+                }
+                return 1;
+              }),
+            };
+            return arg(mockTx);
+          }
+          return Promise.all(
+            (arg as TransactionOperation[]).map((operation) =>
+              typeof operation === 'function' ? operation() : operation,
+            ),
+          );
+        },
       ),
     } as unknown as PrismaService,
     sceneIndexStore,
