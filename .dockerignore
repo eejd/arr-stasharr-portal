@@ -8,6 +8,7 @@ node_modules
 **/dist
 coverage
 tmp
+debugging
 .env
 .env.codex
 infrastructure/compose/.env
