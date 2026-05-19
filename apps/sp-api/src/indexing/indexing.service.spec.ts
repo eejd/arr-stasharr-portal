@@ -481,65 +481,94 @@ function createPrismaMock(config: {
       sceneIndexSummary,
       request,
       syncState,
-      $transaction: jest.fn(
-        async (
-          arg:
-            | TransactionOperation[]
-            | ((tx: unknown) => Promise<unknown>),
-        ) => {
-          if (typeof arg === 'function') {
-            const mockTx = {
-              librarySceneIndex: {
-                upsert: jest.fn(
-                  async (args: {
-                    where: { stashSceneId: string };
-                    create: LibrarySceneIndexRow;
-                    update: LibrarySceneIndexRow;
-                  }) => {
-                    const stashSceneId = args.where.stashSceneId;
-                    const existing = librarySceneIndexStore.get(stashSceneId);
-                    const next = existing
-                      ? { ...existing, ...args.update, stashSceneId }
-                      : { ...args.create, stashSceneId };
-                    librarySceneIndexStore.set(stashSceneId, next);
-                    return next;
-                  },
-                ),
-              },
-              $executeRaw: jest.fn(async (sql: { values: unknown[] }) => {
-                const [
-                  linkedCatalogRefs,
-                  performerIds,
-                  performerNames,
-                  tagIds,
-                  tagNames,
-                  stashSceneId,
-                ] = sql.values;
-                const existing = librarySceneIndexStore.get(
-                  stashSceneId as string,
-                );
-                if (existing) {
-                  librarySceneIndexStore.set(stashSceneId as string, {
-                    ...existing,
-                    linkedCatalogRefs: linkedCatalogRefs as string[],
-                    performerIds: performerIds as string[],
-                    performerNames: performerNames as string[],
-                    tagIds: tagIds as string[],
-                    tagNames: tagNames as string[],
-                  });
-                }
-                return 1;
-              }),
-            };
-            return arg(mockTx);
-          }
-          return Promise.all(
-            (arg as TransactionOperation[]).map((operation) =>
-              typeof operation === 'function' ? operation() : operation,
-            ),
-          );
-        },
+      $transaction: jest.fn(async (operations: TransactionOperation[]) =>
+        Promise.all(
+          operations.map((operation) =>
+            typeof operation === 'function' ? operation() : operation,
+          ),
+        ),
       ),
+      pool: {
+        query: jest.fn(async (_sql: string, values: unknown[]) => {
+          const [
+            stashSceneId,
+            linkedStashId,
+            linkedCatalogRefs,
+            title,
+            description,
+            imageUrl,
+            studioId,
+            studioName,
+            studioImageUrl,
+            performerIds,
+            performerNames,
+            tagIds,
+            tagNames,
+            releaseDate,
+            duration,
+            viewUrl,
+            localCreatedAt,
+            localUpdatedAt,
+            hasFavoritePerformer,
+            favoriteStudio,
+            hasFavoriteTag,
+            lastSyncedAt,
+          ] = values;
+
+          const existing = librarySceneIndexStore.get(stashSceneId as string);
+          const next: LibrarySceneIndexRow = existing
+            ? {
+                ...existing,
+                linkedStashId: linkedStashId as string | null,
+                linkedCatalogRefs: linkedCatalogRefs as string[],
+                title: title as string,
+                description: description as string | null,
+                imageUrl: imageUrl as string | null,
+                studioId: studioId as string | null,
+                studioName: studioName as string | null,
+                studioImageUrl: studioImageUrl as string | null,
+                performerIds: performerIds as string[],
+                performerNames: performerNames as string[],
+                tagIds: tagIds as string[],
+                tagNames: tagNames as string[],
+                releaseDate: releaseDate as string | null,
+                duration: duration as number | null,
+                viewUrl: viewUrl as string,
+                localCreatedAt: localCreatedAt as Date | null,
+                localUpdatedAt: localUpdatedAt as Date | null,
+                hasFavoritePerformer: hasFavoritePerformer as boolean,
+                favoriteStudio: favoriteStudio as boolean,
+                hasFavoriteTag: hasFavoriteTag as boolean,
+                lastSyncedAt: lastSyncedAt as Date,
+              }
+            : {
+                stashSceneId: stashSceneId as string,
+                linkedStashId: linkedStashId as string | null,
+                linkedCatalogRefs: linkedCatalogRefs as string[],
+                title: title as string,
+                description: description as string | null,
+                imageUrl: imageUrl as string | null,
+                studioId: studioId as string | null,
+                studioName: studioName as string | null,
+                studioImageUrl: studioImageUrl as string | null,
+                performerIds: performerIds as string[],
+                performerNames: performerNames as string[],
+                tagIds: tagIds as string[],
+                tagNames: tagNames as string[],
+                releaseDate: releaseDate as string | null,
+                duration: duration as number | null,
+                viewUrl: viewUrl as string,
+                localCreatedAt: localCreatedAt as Date | null,
+                localUpdatedAt: localUpdatedAt as Date | null,
+                hasFavoritePerformer: hasFavoritePerformer as boolean,
+                favoriteStudio: favoriteStudio as boolean,
+                hasFavoriteTag: hasFavoriteTag as boolean,
+                lastSyncedAt: lastSyncedAt as Date,
+              };
+          librarySceneIndexStore.set(stashSceneId as string, next);
+          return { rows: [], rowCount: 1 };
+        }),
+      },
     } as unknown as PrismaService,
     sceneIndexStore,
     librarySceneIndexStore,

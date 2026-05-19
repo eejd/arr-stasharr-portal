@@ -8,6 +8,10 @@ export class PrismaService
   extends PrismaClient
   implements OnModuleInit, OnModuleDestroy
 {
+  // Exposed so callers can bypass the Prisma Wasm engine for operations that
+  // cause unbounded plan cache growth (e.g. upserts with String[] fields).
+  readonly pool: Pool;
+
   constructor() {
     const connectionString = process.env.DATABASE_URL;
 
@@ -29,6 +33,7 @@ export class PrismaService
     const adapter = new PrismaPg(pool);
 
     super({ adapter });
+    this.pool = pool;
   }
 
   async onModuleInit(): Promise<void> {

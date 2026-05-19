@@ -2169,63 +2169,81 @@ export class IndexingService {
       return 0;
     }
 
-    await this.prisma.$transaction(async (tx) => {
-      for (const item of items) {
-        await tx.librarySceneIndex.upsert({
-          where: { stashSceneId: item.id },
-          create: {
-            stashSceneId: item.id,
-            linkedStashId: item.activeCatalogSceneId,
-            title: item.title,
-            description: item.description,
-            imageUrl: item.imageUrl,
-            studioId: item.studioId,
-            studioName: item.studio,
-            studioImageUrl: item.studioImageUrl,
-            releaseDate: item.releaseDate,
-            duration: item.duration,
-            viewUrl: item.viewUrl,
-            localCreatedAt: item.createdAt,
-            localUpdatedAt: item.updatedAt,
-            hasFavoritePerformer: item.hasFavoritePerformer,
-            favoriteStudio: item.favoriteStudio,
-            hasFavoriteTag: item.hasFavoriteTag,
-            lastSyncedAt: syncedAt,
-          },
-          update: {
-            linkedStashId: item.activeCatalogSceneId,
-            title: item.title,
-            description: item.description,
-            imageUrl: item.imageUrl,
-            studioId: item.studioId,
-            studioName: item.studio,
-            studioImageUrl: item.studioImageUrl,
-            releaseDate: item.releaseDate,
-            duration: item.duration,
-            viewUrl: item.viewUrl,
-            localCreatedAt: item.createdAt,
-            localUpdatedAt: item.updatedAt,
-            hasFavoritePerformer: item.hasFavoritePerformer,
-            favoriteStudio: item.favoriteStudio,
-            hasFavoriteTag: item.hasFavoriteTag,
-            lastSyncedAt: syncedAt,
-          },
-        });
+    // pool.query() bypasses the Prisma Wasm engine entirely — no plan cache.
+    // String[] fields inlined via any Prisma path (including $executeRaw) cause
+    // unbounded Wasm linear memory growth; raw pg parameterized queries do not.
+    const sql = `
+      INSERT INTO "LibrarySceneIndex" (
+        "stashSceneId", "linkedStashId", "linkedCatalogRefs",
+        "title", "description", "imageUrl",
+        "studioId", "studioName", "studioImageUrl",
+        "performerIds", "performerNames", "tagIds", "tagNames",
+        "releaseDate", "duration", "viewUrl",
+        "localCreatedAt", "localUpdatedAt",
+        "hasFavoritePerformer", "favoriteStudio", "hasFavoriteTag",
+        "lastSyncedAt", "createdAt", "updatedAt"
+      )
+      VALUES (
+        $1, $2, $3::text[],
+        $4, $5, $6,
+        $7, $8, $9,
+        $10::text[], $11::text[], $12::text[], $13::text[],
+        $14, $15, $16,
+        $17, $18,
+        $19, $20, $21,
+        $22, NOW(), NOW()
+      )
+      ON CONFLICT ("stashSceneId") DO UPDATE SET
+        "linkedStashId"        = EXCLUDED."linkedStashId",
+        "linkedCatalogRefs"    = EXCLUDED."linkedCatalogRefs",
+        "title"                = EXCLUDED."title",
+        "description"          = EXCLUDED."description",
+        "imageUrl"             = EXCLUDED."imageUrl",
+        "studioId"             = EXCLUDED."studioId",
+        "studioName"           = EXCLUDED."studioName",
+        "studioImageUrl"       = EXCLUDED."studioImageUrl",
+        "performerIds"         = EXCLUDED."performerIds",
+        "performerNames"       = EXCLUDED."performerNames",
+        "tagIds"               = EXCLUDED."tagIds",
+        "tagNames"             = EXCLUDED."tagNames",
+        "releaseDate"          = EXCLUDED."releaseDate",
+        "duration"             = EXCLUDED."duration",
+        "viewUrl"              = EXCLUDED."viewUrl",
+        "localCreatedAt"       = EXCLUDED."localCreatedAt",
+        "localUpdatedAt"       = EXCLUDED."localUpdatedAt",
+        "hasFavoritePerformer" = EXCLUDED."hasFavoritePerformer",
+        "favoriteStudio"       = EXCLUDED."favoriteStudio",
+        "hasFavoriteTag"       = EXCLUDED."hasFavoriteTag",
+        "lastSyncedAt"         = EXCLUDED."lastSyncedAt",
+        "updatedAt"            = NOW()
+    `;
 
-        // Array fields are applied via raw SQL so pg passes them as $N parameters
-        // rather than inlining literal values into the Prisma Wasm query plan cache.
-        await tx.$executeRaw(Prisma.sql`
-          UPDATE "LibrarySceneIndex"
-          SET
-            "linkedCatalogRefs" = ${item.linkedCatalogRefs}::text[],
-            "performerIds"      = ${item.performerIds}::text[],
-            "performerNames"    = ${item.performerNames}::text[],
-            "tagIds"            = ${item.tagIds}::text[],
-            "tagNames"          = ${item.tagNames}::text[]
-          WHERE "stashSceneId" = ${item.id}
-        `);
-      }
-    });
+    for (const item of items) {
+      await this.prisma.pool.query(sql, [
+        item.id,                   // $1  stashSceneId
+        item.activeCatalogSceneId, // $2  linkedStashId
+        item.linkedCatalogRefs,    // $3  linkedCatalogRefs::text[]
+        item.title,                // $4  title
+        item.description,          // $5  description
+        item.imageUrl,             // $6  imageUrl
+        item.studioId,             // $7  studioId
+        item.studio,               // $8  studioName
+        item.studioImageUrl,       // $9  studioImageUrl
+        item.performerIds,         // $10 performerIds::text[]
+        item.performerNames,       // $11 performerNames::text[]
+        item.tagIds,               // $12 tagIds::text[]
+        item.tagNames,             // $13 tagNames::text[]
+        item.releaseDate,          // $14 releaseDate
+        item.duration,             // $15 duration
+        item.viewUrl,              // $16 viewUrl
+        item.createdAt,            // $17 localCreatedAt
+        item.updatedAt,            // $18 localUpdatedAt
+        item.hasFavoritePerformer, // $19 hasFavoritePerformer
+        item.favoriteStudio,       // $20 favoriteStudio
+        item.hasFavoriteTag,       // $21 hasFavoriteTag
+        syncedAt,                  // $22 lastSyncedAt
+      ]);
+    }
 
     return items.length;
   }
