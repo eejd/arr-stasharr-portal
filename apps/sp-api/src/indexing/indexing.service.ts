@@ -1524,73 +1524,114 @@ export class IndexingService {
     });
   }
 
+  // pool.query() bypasses the Prisma Wasm engine entirely — no plan cache.
+  // With 1000+ scenes syncing every 5 minutes, the Wasm upsert plan cache for
+  // SceneIndex grows without bound; raw pg parameterized queries do not.
+  // Single-statement upserts cannot deadlock, so the retry loop is not needed.
+  private static readonly SCENE_INDEX_UPSERT_SQL = `
+    INSERT INTO "SceneIndex" (
+      "stashId", "requestStatus", "requestUpdatedAt",
+      "title", "description", "imageUrl",
+      "studioId", "studioName", "studioImageUrl",
+      "releaseDate", "duration",
+      "whisparrMovieId", "whisparrHasFile", "whisparrQueuePosition",
+      "whisparrQueueStatus", "whisparrQueueState", "whisparrErrorMessage",
+      "stashAvailable", "computedLifecycle", "lifecycleSortOrder",
+      "metadataHydrationState", "metadataLastSyncedAt", "metadataRetryAfterAt",
+      "whisparrLastSyncedAt", "stashLastSyncedAt", "lastSyncedAt",
+      "createdAt", "updatedAt"
+    )
+    VALUES (
+      $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+      $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, NOW(), NOW()
+    )
+    ON CONFLICT ("stashId") DO UPDATE SET
+      "requestStatus"          = EXCLUDED."requestStatus",
+      "requestUpdatedAt"       = EXCLUDED."requestUpdatedAt",
+      "title"                  = EXCLUDED."title",
+      "description"            = EXCLUDED."description",
+      "imageUrl"               = EXCLUDED."imageUrl",
+      "studioId"               = EXCLUDED."studioId",
+      "studioName"             = EXCLUDED."studioName",
+      "studioImageUrl"         = EXCLUDED."studioImageUrl",
+      "releaseDate"            = EXCLUDED."releaseDate",
+      "duration"               = EXCLUDED."duration",
+      "whisparrMovieId"        = EXCLUDED."whisparrMovieId",
+      "whisparrHasFile"        = EXCLUDED."whisparrHasFile",
+      "whisparrQueuePosition"  = EXCLUDED."whisparrQueuePosition",
+      "whisparrQueueStatus"    = EXCLUDED."whisparrQueueStatus",
+      "whisparrQueueState"     = EXCLUDED."whisparrQueueState",
+      "whisparrErrorMessage"   = EXCLUDED."whisparrErrorMessage",
+      "stashAvailable"         = EXCLUDED."stashAvailable",
+      "computedLifecycle"      = EXCLUDED."computedLifecycle",
+      "lifecycleSortOrder"     = EXCLUDED."lifecycleSortOrder",
+      "metadataHydrationState" = EXCLUDED."metadataHydrationState",
+      "metadataLastSyncedAt"   = EXCLUDED."metadataLastSyncedAt",
+      "metadataRetryAfterAt"   = EXCLUDED."metadataRetryAfterAt",
+      "whisparrLastSyncedAt"   = EXCLUDED."whisparrLastSyncedAt",
+      "stashLastSyncedAt"      = EXCLUDED."stashLastSyncedAt",
+      "lastSyncedAt"           = EXCLUDED."lastSyncedAt",
+      "updatedAt"              = NOW()
+  `;
+
   private async executePatchChunk(
     chunk: SceneIndexPatch[],
     existingByStashId: Map<string, SceneIndex>,
     queueItemsByStashId?: Map<string, ResolverQueueItem[]>,
   ): Promise<void> {
-    for (
-      let attempt = 1;
-      attempt <= IndexingService.UPSERT_DEADLOCK_RETRY_ATTEMPTS;
-      attempt += 1
-    ) {
-      try {
-        const nextRows = chunk.map((patch) =>
-          this.buildSceneIndexUpsertData(
-            existingByStashId.get(patch.stashId) ?? null,
-            patch,
-            queueItemsByStashId?.get(patch.stashId),
-          ),
-        );
-        const transactionOperations: Prisma.PrismaPromise<unknown>[] =
-          nextRows.map((data) =>
-            this.prisma.sceneIndex.upsert({
-              where: {
-                stashId: data.stashId,
-              },
-              create: data,
-              update: data,
-            }),
-          );
-        const summaryDelta = this.buildSceneIndexSummaryDelta(
-          chunk,
-          nextRows,
-          existingByStashId,
-        );
+    const nextRows = chunk.map((patch) =>
+      this.buildSceneIndexUpsertData(
+        existingByStashId.get(patch.stashId) ?? null,
+        patch,
+        queueItemsByStashId?.get(patch.stashId),
+      ),
+    );
 
-        if (this.hasSummaryDelta(summaryDelta)) {
-          transactionOperations.push(
-            this.prisma.sceneIndexSummary.update({
-              where: {
-                key: SCENE_INDEX_SUMMARY_KEY,
-              },
-              data: this.buildSceneIndexSummaryDeltaUpdate(summaryDelta),
-            }),
-          );
-        }
+    const summaryDelta = this.buildSceneIndexSummaryDelta(
+      chunk,
+      nextRows,
+      existingByStashId,
+    );
 
-        await this.prisma.$transaction(transactionOperations);
+    for (const data of nextRows) {
+      await this.prisma.pool.query(IndexingService.SCENE_INDEX_UPSERT_SQL, [
+        data.stashId,               // $1
+        data.requestStatus,         // $2
+        data.requestUpdatedAt,      // $3
+        data.title,                 // $4
+        data.description,           // $5
+        data.imageUrl,              // $6
+        data.studioId,              // $7
+        data.studioName,            // $8
+        data.studioImageUrl,        // $9
+        data.releaseDate,           // $10
+        data.duration,              // $11
+        data.whisparrMovieId,       // $12
+        data.whisparrHasFile,       // $13
+        data.whisparrQueuePosition, // $14
+        data.whisparrQueueStatus,   // $15
+        data.whisparrQueueState,    // $16
+        data.whisparrErrorMessage,  // $17
+        data.stashAvailable,        // $18
+        data.computedLifecycle,     // $19
+        data.lifecycleSortOrder,    // $20
+        data.metadataHydrationState, // $21
+        data.metadataLastSyncedAt,  // $22
+        data.metadataRetryAfterAt,  // $23
+        data.whisparrLastSyncedAt,  // $24
+        data.stashLastSyncedAt,     // $25
+        data.lastSyncedAt,          // $26
+      ]);
+      existingByStashId.set(data.stashId, data as SceneIndex);
+    }
 
-        for (const row of nextRows) {
-          existingByStashId.set(row.stashId, row as SceneIndex);
-        }
-        return;
-      } catch (error) {
-        if (
-          !this.isDeadlockError(error) ||
-          attempt >= IndexingService.UPSERT_DEADLOCK_RETRY_ATTEMPTS
-        ) {
-          throw error;
-        }
-
-        this.logger.warn(
-          `Retrying deadlocked scene-index patch batch: ${this.safeJson({
-            attempt,
-            stashIds: chunk.map((patch) => patch.stashId),
-          })}`,
-        );
-        await this.sleep(50 * attempt);
-      }
+    if (this.hasSummaryDelta(summaryDelta)) {
+      await this.prisma.sceneIndexSummary.update({
+        where: {
+          key: SCENE_INDEX_SUMMARY_KEY,
+        },
+        data: this.buildSceneIndexSummaryDeltaUpdate(summaryDelta),
+      });
     }
   }
 

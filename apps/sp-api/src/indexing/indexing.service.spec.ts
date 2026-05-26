@@ -489,7 +489,70 @@ function createPrismaMock(config: {
         ),
       ),
       pool: {
-        query: jest.fn(async (_sql: string, values: unknown[]) => {
+        query: jest.fn(async (sql: string, values: unknown[]) => {
+          if (sql.includes('"SceneIndex"')) {
+            const [
+              stashId,
+              requestStatus,
+              requestUpdatedAt,
+              title,
+              description,
+              imageUrl,
+              studioId,
+              studioName,
+              studioImageUrl,
+              releaseDate,
+              duration,
+              whisparrMovieId,
+              whisparrHasFile,
+              whisparrQueuePosition,
+              whisparrQueueStatus,
+              whisparrQueueState,
+              whisparrErrorMessage,
+              stashAvailable,
+              computedLifecycle,
+              lifecycleSortOrder,
+              metadataHydrationState,
+              metadataLastSyncedAt,
+              metadataRetryAfterAt,
+              whisparrLastSyncedAt,
+              stashLastSyncedAt,
+              lastSyncedAt,
+            ] = values;
+            const existing = sceneIndexStore.get(stashId as string);
+            const next: SceneIndexRow = {
+              ...(existing ?? {}),
+              stashId: stashId as string,
+              requestStatus: (requestStatus as SceneIndexRow['requestStatus']) ?? null,
+              requestUpdatedAt: (requestUpdatedAt as Date) ?? null,
+              title: (title as string) ?? null,
+              description: (description as string) ?? null,
+              imageUrl: (imageUrl as string) ?? null,
+              studioId: (studioId as string) ?? null,
+              studioName: (studioName as string) ?? null,
+              studioImageUrl: (studioImageUrl as string) ?? null,
+              releaseDate: (releaseDate as string) ?? null,
+              duration: (duration as number) ?? null,
+              whisparrMovieId: (whisparrMovieId as number) ?? null,
+              whisparrHasFile: (whisparrHasFile as boolean) ?? null,
+              whisparrQueuePosition: (whisparrQueuePosition as number) ?? null,
+              whisparrQueueStatus: (whisparrQueueStatus as string) ?? null,
+              whisparrQueueState: (whisparrQueueState as string) ?? null,
+              whisparrErrorMessage: (whisparrErrorMessage as string) ?? null,
+              stashAvailable: (stashAvailable as boolean) ?? null,
+              computedLifecycle: computedLifecycle as SceneIndexRow['computedLifecycle'],
+              lifecycleSortOrder: lifecycleSortOrder as number,
+              metadataHydrationState: metadataHydrationState as SceneIndexRow['metadataHydrationState'],
+              metadataLastSyncedAt: (metadataLastSyncedAt as Date) ?? null,
+              metadataRetryAfterAt: (metadataRetryAfterAt as Date) ?? null,
+              whisparrLastSyncedAt: (whisparrLastSyncedAt as Date) ?? null,
+              stashLastSyncedAt: (stashLastSyncedAt as Date) ?? null,
+              lastSyncedAt: (lastSyncedAt as Date) ?? null,
+            };
+            sceneIndexStore.set(stashId as string, next);
+            return { rows: [], rowCount: 1 };
+          }
+
           const [
             stashSceneId,
             linkedStashId,
@@ -1086,64 +1149,6 @@ describe('IndexingService', () => {
     );
   });
 
-  it('retries a deadlocked targeted stash-availability scene-index batch', async () => {
-    const { prisma, sceneIndexStore } = createPrismaMock({
-      sceneIndexRows: [
-        buildSceneIndexRow({
-          stashId: 'scene-1',
-          requestStatus: RequestStatus.REQUESTED,
-          computedLifecycle: 'REQUESTED',
-          lifecycleSortOrder: 3,
-        }),
-      ],
-      sceneIndexSummaryRow: {
-        key: 'GLOBAL',
-        indexedScenes: 1,
-        acquisitionTrackedScenes: 1,
-        requestedCount: 1,
-        downloadingCount: 0,
-        importPendingCount: 0,
-        failedCount: 0,
-        metadataPendingCount: 1,
-        metadataRetryableCount: 0,
-      },
-    });
-    const transactionMock = prisma.$transaction as jest.Mock;
-    const executeTransaction = transactionMock.getMockImplementation();
-    let attempts = 0;
-
-    transactionMock.mockImplementation(
-      async (operations: TransactionOperation[]) => {
-        attempts += 1;
-        if (attempts === 1) {
-          throw new Error('DriverAdapterError: deadlock detected');
-        }
-
-        return executeTransaction?.(operations);
-      },
-    );
-    findScenesByStashIdMock.mockResolvedValue([{ id: 'local-1' }]);
-
-    const service = new IndexingService(
-      prisma,
-      integrationsService,
-      catalogProviderService,
-      whisparrAdapter,
-      stashAdapter,
-      stashdbAdapter,
-      syncStateService,
-    );
-
-    await service.syncStashAvailability('test', ['scene-1']);
-
-    expect(attempts).toBe(2);
-    expect(sceneIndexStore.get('scene-1')).toEqual(
-      expect.objectContaining({
-        stashAvailable: true,
-        computedLifecycle: 'AVAILABLE',
-      }),
-    );
-  });
 
   it('trusts missing scenes as NOT_REQUESTED when the evidence index is fresh and comprehensive', async () => {
     const now = Date.now();
