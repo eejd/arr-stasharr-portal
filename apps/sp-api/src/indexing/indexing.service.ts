@@ -1991,57 +1991,37 @@ export class IndexingService {
   }
 
   private async rebuildSceneIndexSummary(): Promise<void> {
-    const [
-      indexedScenes,
-      requestedCount,
-      downloadingCount,
-      importPendingCount,
-      failedCount,
-      metadataPendingCount,
-      metadataRetryableCount,
-      newestRow,
-    ] = await this.prisma.$transaction([
-      this.prisma.sceneIndex.count(),
-      this.prisma.sceneIndex.count({
-        where: {
-          computedLifecycle: SceneLifecycle.REQUESTED,
-        },
-      }),
-      this.prisma.sceneIndex.count({
-        where: {
-          computedLifecycle: SceneLifecycle.DOWNLOADING,
-        },
-      }),
-      this.prisma.sceneIndex.count({
-        where: {
-          computedLifecycle: SceneLifecycle.IMPORT_PENDING,
-        },
-      }),
-      this.prisma.sceneIndex.count({
-        where: {
-          computedLifecycle: SceneLifecycle.FAILED,
-        },
-      }),
-      this.prisma.sceneIndex.count({
-        where: {
-          metadataHydrationState: MetadataHydrationState.PENDING,
-        },
-      }),
-      this.prisma.sceneIndex.count({
-        where: {
-          metadataHydrationState: MetadataHydrationState.FAILED_RETRYABLE,
-        },
-      }),
-      this.prisma.sceneIndex.findFirst({
-        select: {
-          lastSyncedAt: true,
-          updatedAt: true,
-        },
-        orderBy: {
-          updatedAt: 'desc',
-        },
-      }),
-    ]);
+    const result = await this.prisma.pool.query<{
+      indexed_scenes: string;
+      requested_count: string;
+      downloading_count: string;
+      import_pending_count: string;
+      failed_count: string;
+      metadata_pending_count: string;
+      metadata_retryable_count: string;
+      newest_write_at: Date | null;
+    }>(
+      `SELECT
+        COUNT(*) AS indexed_scenes,
+        COUNT(*) FILTER (WHERE "computedLifecycle" = 'REQUESTED') AS requested_count,
+        COUNT(*) FILTER (WHERE "computedLifecycle" = 'DOWNLOADING') AS downloading_count,
+        COUNT(*) FILTER (WHERE "computedLifecycle" = 'IMPORT_PENDING') AS import_pending_count,
+        COUNT(*) FILTER (WHERE "computedLifecycle" = 'FAILED') AS failed_count,
+        COUNT(*) FILTER (WHERE "metadataHydrationState" = 'PENDING') AS metadata_pending_count,
+        COUNT(*) FILTER (WHERE "metadataHydrationState" = 'FAILED_RETRYABLE') AS metadata_retryable_count,
+        (SELECT COALESCE("lastSyncedAt", "updatedAt") FROM "SceneIndex" ORDER BY "updatedAt" DESC LIMIT 1) AS newest_write_at
+      FROM "SceneIndex"`,
+    );
+
+    const row = result.rows[0];
+    const indexedScenes = parseInt(row.indexed_scenes, 10);
+    const requestedCount = parseInt(row.requested_count, 10);
+    const downloadingCount = parseInt(row.downloading_count, 10);
+    const importPendingCount = parseInt(row.import_pending_count, 10);
+    const failedCount = parseInt(row.failed_count, 10);
+    const metadataPendingCount = parseInt(row.metadata_pending_count, 10);
+    const metadataRetryableCount = parseInt(row.metadata_retryable_count, 10);
+    const lastIndexWriteAt = row.newest_write_at ?? null;
 
     await this.prisma.sceneIndexSummary.upsert({
       where: {
@@ -2058,8 +2038,7 @@ export class IndexingService {
         failedCount,
         metadataPendingCount,
         metadataRetryableCount,
-        lastIndexWriteAt:
-          newestRow?.lastSyncedAt ?? newestRow?.updatedAt ?? null,
+        lastIndexWriteAt,
       },
       update: {
         indexedScenes,
@@ -2071,8 +2050,7 @@ export class IndexingService {
         failedCount,
         metadataPendingCount,
         metadataRetryableCount,
-        lastIndexWriteAt:
-          newestRow?.lastSyncedAt ?? newestRow?.updatedAt ?? null,
+        lastIndexWriteAt,
       },
     });
   }
@@ -2393,23 +2371,22 @@ export class IndexingService {
   }
 
   private async shouldRunScheduledMetadataBackfill(): Promise<boolean> {
-    const [
-      pendingMetadataCount,
-      retryableMetadataCount,
-      staleMetadataCount,
-      syncState,
-    ] = await Promise.all([
-      this.prisma.sceneIndex.count({
-        where: {
-          metadataHydrationState: MetadataHydrationState.PENDING,
-        },
-      }),
-      this.prisma.sceneIndex.count({
-        where: this.buildMissingMetadataBacklogWhere(),
-      }),
-      this.prisma.sceneIndex.count({
-        where: this.buildStaleHydratedMetadataWhere(),
-      }),
+    const staleThreshold = new Date(
+      Date.now() - IndexingService.METADATA_REFRESH_MAX_AGE_MS,
+    );
+    const [countResult, syncState] = await Promise.all([
+      this.prisma.pool.query<{
+        pending_count: string;
+        retryable_count: string;
+        stale_count: string;
+      }>(
+        `SELECT
+          COUNT(*) FILTER (WHERE "metadataHydrationState" = 'PENDING') AS pending_count,
+          COUNT(*) FILTER (WHERE "metadataHydrationState" = 'FAILED_RETRYABLE') AS retryable_count,
+          COUNT(*) FILTER (WHERE "metadataHydrationState" = 'HYDRATED' AND "metadataLastSyncedAt" <= $1) AS stale_count
+        FROM "SceneIndex"`,
+        [staleThreshold],
+      ),
       this.prisma.syncState.findUnique({
         where: {
           jobName: INDEXING_JOB_NAMES.METADATA_BACKFILL,
@@ -2419,6 +2396,11 @@ export class IndexingService {
         },
       }),
     ]);
+
+    const countRow = countResult.rows[0];
+    const pendingMetadataCount = parseInt(countRow.pending_count, 10);
+    const retryableMetadataCount = parseInt(countRow.retryable_count, 10);
+    const staleMetadataCount = parseInt(countRow.stale_count, 10);
 
     const targetIntervalMs =
       pendingMetadataCount > 0
@@ -2435,12 +2417,6 @@ export class IndexingService {
     }
 
     return Date.now() - lastSuccessAt.getTime() >= targetIntervalMs;
-  }
-
-  private buildMissingMetadataBacklogWhere(): Prisma.SceneIndexWhereInput {
-    return {
-      metadataHydrationState: MetadataHydrationState.FAILED_RETRYABLE,
-    };
   }
 
   private buildMetadataBackfillWhere(
