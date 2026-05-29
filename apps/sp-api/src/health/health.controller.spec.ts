@@ -1,13 +1,13 @@
-import { PrismaService } from '../prisma/prisma.service';
+import { DbService } from '../db/db.service';
+import { createMockDb } from '../__test-helpers__/drizzle-in-memory-db';
 import { HealthController } from './health.controller';
 
 describe('HealthController', () => {
   const originalStasharrVersion = process.env.STASHARR_VERSION;
   const originalNpmPackageVersion = process.env.npm_package_version;
 
-  const prisma = {
-    $queryRaw: jest.fn().mockResolvedValue([{ result: 1 }]),
-  } as unknown as PrismaService;
+  const db = createMockDb(new Map());
+  const dbService = { db } as unknown as DbService;
 
   let controller: HealthController;
 
@@ -15,7 +15,7 @@ describe('HealthController', () => {
     jest.clearAllMocks();
     delete process.env.STASHARR_VERSION;
     delete process.env.npm_package_version;
-    controller = new HealthController(prisma);
+    controller = new HealthController(dbService);
   });
 
   afterAll(() => {
@@ -33,7 +33,7 @@ describe('HealthController', () => {
       service: 'sp-api',
       version: '9.9.9-test',
     });
-    expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(db.execute).toHaveBeenCalledTimes(1);
   });
 
   it('falls back to npm_package_version when STASHARR_VERSION is unset', async () => {

@@ -3,10 +3,12 @@
 import * as argon2 from 'argon2';
 import { ConflictException, UnauthorizedException } from '@nestjs/common';
 import type { Request, Response } from 'express';
-import { PrismaService } from '../prisma/prisma.service';
+import { DbService } from '../db/db.service';
+import { adminUser as adminUserTable, adminSession as adminSessionTable } from '../db/schema';
 import { AuthService } from './auth.service';
 import { LoginAttemptService } from './login-attempt.service';
 import { SessionCookieService } from './session-cookie.service';
+import { createMockDb, type Row } from '../__test-helpers__/drizzle-in-memory-db';
 
 interface AdminUserRecord {
   id: string;
@@ -29,19 +31,75 @@ interface AdminSessionRecord {
   updatedAt: Date;
 }
 
+function createDbMock(
+  initialUsers: AdminUserRecord[] = [],
+  initialSessions: AdminSessionRecord[] = [],
+) {
+  const userStore = new Map<string, Row>(
+    initialUsers.map((u) => [u.id, u as unknown as Row]),
+  );
+  const sessionStore = new Map<string, Row>(
+    initialSessions.map((s) => [s.id, s as unknown as Row]),
+  );
+
+  const tableMap = new Map([
+    [adminUserTable, { store: userStore, primaryKey: (r: Row) => String(r.id) }],
+    [adminSessionTable, { store: sessionStore, primaryKey: (r: Row) => String(r.id) }],
+  ]);
+
+  const db = createMockDb(tableMap);
+
+  // Wrap insert to enforce uniqueness constraints
+  const originalInsert = db.insert.bind(db);
+  (db as unknown as Record<string, unknown>).insert = (tableRef: object) => {
+    const result = originalInsert(tableRef);
+    // Patch the values().returning() to check unique constraints for adminUser
+    if (tableRef === adminUserTable) {
+      const originalValues = result.values.bind(result);
+      result.values = (data: Row | Row[]) => {
+        const inner = originalValues(data);
+        const originalReturning = inner.returning.bind(inner);
+        inner.returning = async () => {
+          const rows = Array.isArray(data) ? data : [data];
+          for (const row of rows) {
+            for (const existing of userStore.values()) {
+              if (existing.singletonKey === row.singletonKey) {
+                throw createUniqueConstraintError();
+              }
+              if (existing.normalizedUsername === row.normalizedUsername) {
+                throw createUniqueConstraintError();
+              }
+            }
+          }
+          return originalReturning();
+        };
+        return inner;
+      };
+    }
+    return result;
+  };
+
+  return {
+    dbService: { db } as unknown as DbService,
+    userStore,
+    sessionStore,
+  };
+}
+
 describe('AuthService', () => {
-  let adminUsers: AdminUserRecord[];
-  let adminSessions: AdminSessionRecord[];
-  let prisma: PrismaService;
+  let userStore: Map<string, Row>;
+  let sessionStore: Map<string, Row>;
+  let dbService: DbService;
   let sessionCookieService: jest.Mocked<SessionCookieService>;
   let loginAttemptService: jest.Mocked<LoginAttemptService>;
   let service: AuthService;
 
   beforeEach(() => {
-    adminUsers = [];
-    adminSessions = [];
+    const mock = createDbMock();
+    dbService = mock.dbService;
+    userStore = mock.userStore;
+    sessionStore = mock.sessionStore;
 
-    prisma = createPrismaMock();
     sessionCookieService = {
       cookieName: 'stasharr_session',
       sessionTtlMs: 30 * 24 * 60 * 60 * 1000,
@@ -55,11 +113,7 @@ describe('AuthService', () => {
       clear: jest.fn(),
     } as unknown as jest.Mocked<LoginAttemptService>;
 
-    service = new AuthService(
-      prisma,
-      sessionCookieService,
-      loginAttemptService,
-    );
+    service = new AuthService(dbService, sessionCookieService, loginAttemptService);
   });
 
   it('allows bootstrap only when no admin exists and stores a password hash', async () => {
@@ -80,18 +134,18 @@ describe('AuthService', () => {
       authenticated: true,
       username: 'LocalAdmin',
     });
-    expect(adminUsers).toHaveLength(1);
-    expect(adminUsers[0]?.passwordHash).not.toBe('this-is-a-strong-password');
+    expect(userStore.size).toBe(1);
+    const user = Array.from(userStore.values())[0] as unknown as AdminUserRecord;
+    expect(user.passwordHash).not.toBe('this-is-a-strong-password');
     await expect(
-      argon2.verify(adminUsers[0].passwordHash, 'this-is-a-strong-password'),
+      argon2.verify(user.passwordHash, 'this-is-a-strong-password'),
     ).resolves.toBe(true);
     expect(sessionCookieService.setSessionCookie).toHaveBeenCalledTimes(1);
   });
 
   it('blocks bootstrap once an admin account already exists', async () => {
-    adminUsers.push(
-      await createAdminUser('existing-admin', 'already-present-password'),
-    );
+    const existingUser = await createAdminUser('existing-admin', 'already-present-password');
+    userStore.set(existingUser.id, existingUser as unknown as Row);
 
     await expect(
       service.bootstrapAdmin(
@@ -106,9 +160,10 @@ describe('AuthService', () => {
   });
 
   it('treats create-time bootstrap conflicts as setup already completed', async () => {
-    (prisma.adminUser.create as jest.Mock).mockRejectedValueOnce(
-      createUniqueConstraintError(),
-    );
+    // Simulate a race: first check sees 0 users (bootstrap allowed), but insert hits uniqueness
+    // Pre-populate singletonKey=1 so the uniqueness check throws
+    const existingUser = await createAdminUser('existing-admin', 'already-present-password');
+    userStore.set(existingUser.id, existingUser as unknown as Row);
 
     await expect(
       service.bootstrapAdmin(
@@ -123,9 +178,8 @@ describe('AuthService', () => {
   });
 
   it('logs in successfully with the correct password and creates a session', async () => {
-    adminUsers.push(
-      await createAdminUser('local-admin', 'correct-password-123'),
-    );
+    const user = await createAdminUser('local-admin', 'correct-password-123');
+    userStore.set(user.id, user as unknown as Row);
 
     const status = await service.login(
       {
@@ -142,14 +196,13 @@ describe('AuthService', () => {
       username: 'local-admin',
     });
     expect(loginAttemptService.clear).toHaveBeenCalledTimes(2);
-    expect(adminSessions).toHaveLength(1);
+    expect(sessionStore.size).toBe(1);
     expect(sessionCookieService.setSessionCookie).toHaveBeenCalledTimes(1);
   });
 
   it('uses the observed client ip for login throttling instead of forwarded headers', async () => {
-    adminUsers.push(
-      await createAdminUser('local-admin', 'correct-password-123'),
-    );
+    const user = await createAdminUser('local-admin', 'correct-password-123');
+    userStore.set(user.id, user as unknown as Row);
 
     await service.login(
       {
@@ -164,20 +217,13 @@ describe('AuthService', () => {
       createResponse(),
     );
 
-    expect(loginAttemptService.assertAllowed).toHaveBeenNthCalledWith(
-      1,
-      'ip:10.0.0.42',
-    );
-    expect(loginAttemptService.assertAllowed).toHaveBeenNthCalledWith(
-      2,
-      'login:10.0.0.42:local-admin',
-    );
+    expect(loginAttemptService.assertAllowed).toHaveBeenNthCalledWith(1, 'ip:10.0.0.42');
+    expect(loginAttemptService.assertAllowed).toHaveBeenNthCalledWith(2, 'login:10.0.0.42:local-admin');
   });
 
   it('fails login with a generic error when the password is incorrect', async () => {
-    adminUsers.push(
-      await createAdminUser('local-admin', 'correct-password-123'),
-    );
+    const user = await createAdminUser('local-admin', 'correct-password-123');
+    userStore.set(user.id, user as unknown as Row);
 
     await expect(
       service.login(
@@ -192,24 +238,17 @@ describe('AuthService', () => {
 
     expect(loginAttemptService.recordFailure).toHaveBeenCalledTimes(2);
     expect(loginAttemptService.clear).not.toHaveBeenCalled();
-    expect(adminSessions).toHaveLength(0);
+    expect(sessionStore.size).toBe(0);
   });
 
   it('changes the password, removes other sessions, and invalidates the old password', async () => {
-    const adminUser = await createAdminUser('local-admin', 'old-password-123');
-    adminUsers.push(adminUser);
+    const user = await createAdminUser('local-admin', 'old-password-123');
+    userStore.set(user.id, user as unknown as Row);
 
-    const currentSession = createAdminSession(
-      adminUser.id,
-      adminUser.sessionVersion,
-      'session-1',
-    );
-    const oldSession = createAdminSession(
-      adminUser.id,
-      adminUser.sessionVersion,
-      'session-2',
-    );
-    adminSessions.push(currentSession, oldSession);
+    const currentSession = createAdminSession(user.id, user.sessionVersion, 'session-1');
+    const oldSession = createAdminSession(user.id, user.sessionVersion, 'session-2');
+    sessionStore.set(currentSession.id, currentSession as unknown as Row);
+    sessionStore.set(oldSession.id, oldSession as unknown as Row);
 
     sessionCookieService.readSessionId.mockReturnValue(currentSession.id);
 
@@ -222,16 +261,21 @@ describe('AuthService', () => {
       },
     );
 
-    expect(adminUsers[0]?.sessionVersion).toBe(2);
+    const updatedUser = userStore.get(user.id) as unknown as AdminUserRecord;
+    expect(updatedUser.sessionVersion).toBe(2);
     await expect(
-      argon2.verify(adminUsers[0].passwordHash, 'new-password-456'),
+      argon2.verify(updatedUser.passwordHash, 'new-password-456'),
     ).resolves.toBe(true);
     await expect(
-      argon2.verify(adminUsers[0].passwordHash, 'old-password-123'),
+      argon2.verify(updatedUser.passwordHash, 'old-password-123'),
     ).resolves.toBe(false);
-    expect(adminSessions).toHaveLength(1);
-    expect(adminSessions[0]?.id).toBe(currentSession.id);
-    expect(adminSessions[0]?.sessionVersion).toBe(2);
+
+    expect(sessionStore.size).toBe(1);
+    expect(sessionStore.has(currentSession.id)).toBe(true);
+    expect(sessionStore.has(oldSession.id)).toBe(false);
+
+    const updatedSession = sessionStore.get(currentSession.id) as unknown as AdminSessionRecord;
+    expect(updatedSession.sessionVersion).toBe(2);
 
     sessionCookieService.readSessionId.mockReturnValue(oldSession.id);
     await expect(
@@ -245,132 +289,6 @@ describe('AuthService', () => {
       username: null,
     });
   });
-
-  function createPrismaMock(): PrismaService {
-    return {
-      adminUser: {
-        count: jest.fn(async () => adminUsers.length),
-        create: jest.fn(async ({ data }) => {
-          if (
-            adminUsers.some(
-              (candidate) =>
-                candidate.singletonKey === (data.singletonKey ?? 1),
-            )
-          ) {
-            throw createUniqueConstraintError();
-          }
-
-          if (
-            adminUsers.some(
-              (candidate) =>
-                candidate.normalizedUsername === data.normalizedUsername,
-            )
-          ) {
-            throw createUniqueConstraintError();
-          }
-
-          const record: AdminUserRecord = {
-            id: `user-${adminUsers.length + 1}`,
-            singletonKey: data.singletonKey ?? 1,
-            username: data.username,
-            normalizedUsername: data.normalizedUsername,
-            passwordHash: data.passwordHash,
-            sessionVersion: data.sessionVersion ?? 1,
-            createdAt: new Date(),
-            updatedAt: new Date(),
-          };
-          adminUsers.push(record);
-          return record;
-        }),
-        findUnique: jest.fn(async ({ where }) => {
-          if (where.id) {
-            return adminUsers.find((user) => user.id === where.id) ?? null;
-          }
-
-          if (where.normalizedUsername) {
-            return (
-              adminUsers.find(
-                (user) => user.normalizedUsername === where.normalizedUsername,
-              ) ?? null
-            );
-          }
-
-          return null;
-        }),
-        update: jest.fn(async ({ where, data }) => {
-          const user = adminUsers.find(
-            (candidate) => candidate.id === where.id,
-          );
-          if (!user) {
-            throw new Error(`Unknown admin user ${where.id}`);
-          }
-
-          user.passwordHash = data.passwordHash ?? user.passwordHash;
-          user.sessionVersion = data.sessionVersion ?? user.sessionVersion;
-          user.updatedAt = new Date();
-          return user;
-        }),
-      },
-      adminSession: {
-        create: jest.fn(async ({ data }) => {
-          const record: AdminSessionRecord = createAdminSession(
-            data.userId,
-            data.sessionVersion,
-            `session-${adminSessions.length + 1}`,
-          );
-          record.expiresAt = data.expiresAt;
-          adminSessions.push(record);
-          return record;
-        }),
-        findUnique: jest.fn(async ({ where }) => {
-          const session = adminSessions.find(
-            (candidate) => candidate.id === where.id,
-          );
-          if (!session) {
-            return null;
-          }
-
-          const user = adminUsers.find(
-            (candidate) => candidate.id === session.userId,
-          );
-          return {
-            ...session,
-            user: user && {
-              id: user.id,
-              username: user.username,
-              normalizedUsername: user.normalizedUsername,
-              sessionVersion: user.sessionVersion,
-            },
-          };
-        }),
-        deleteMany: jest.fn(async ({ where }) => {
-          adminSessions = adminSessions.filter(
-            (session) => !matchesSessionDelete(session, where),
-          );
-
-          return { count: 1 };
-        }),
-        update: jest.fn(async ({ where, data }) => {
-          const session = adminSessions.find(
-            (candidate) => candidate.id === where.id,
-          );
-          if (!session) {
-            throw new Error(`Unknown admin session ${where.id}`);
-          }
-
-          session.sessionVersion =
-            data.sessionVersion ?? session.sessionVersion;
-          session.expiresAt = data.expiresAt ?? session.expiresAt;
-          session.lastSeenAt = data.lastSeenAt ?? session.lastSeenAt;
-          session.updatedAt = new Date();
-          return session;
-        }),
-      },
-      $transaction: jest.fn(async (operations: Promise<unknown>[]) =>
-        Promise.all(operations),
-      ),
-    } as unknown as PrismaService;
-  }
 });
 
 function createRequest(
@@ -382,19 +300,13 @@ function createRequest(
   } = {},
 ): Request {
   const headers: Record<string, string> = {};
-  if (options.cookie) {
-    headers.cookie = options.cookie;
-  }
-  if (options.forwardedFor) {
-    headers['x-forwarded-for'] = options.forwardedFor;
-  }
+  if (options.cookie) headers.cookie = options.cookie;
+  if (options.forwardedFor) headers['x-forwarded-for'] = options.forwardedFor;
 
   return {
     headers,
     ip: options.ip ?? '127.0.0.1',
-    socket: {
-      remoteAddress: options.remoteAddress ?? '127.0.0.1',
-    },
+    socket: { remoteAddress: options.remoteAddress ?? '127.0.0.1' },
   } as unknown as Request;
 }
 
@@ -405,29 +317,20 @@ function createResponse(): Response {
   } as unknown as Response;
 }
 
-async function createAdminUser(
-  username: string,
-  password: string,
-): Promise<AdminUserRecord> {
+async function createAdminUser(username: string, password: string): Promise<AdminUserRecord> {
   return {
     id: `user-${username}`,
     singletonKey: 1,
     username,
     normalizedUsername: username.toLowerCase(),
-    passwordHash: await argon2.hash(password, {
-      type: argon2.argon2id,
-    }),
+    passwordHash: await argon2.hash(password, { type: argon2.argon2id }),
     sessionVersion: 1,
     createdAt: new Date(),
     updatedAt: new Date(),
   };
 }
 
-function createAdminSession(
-  userId: string,
-  sessionVersion: number,
-  id: string,
-): AdminSessionRecord {
+function createAdminSession(userId: string, sessionVersion: number, id: string): AdminSessionRecord {
   return {
     id,
     userId,
@@ -439,27 +342,6 @@ function createAdminSession(
   };
 }
 
-function matchesSessionDelete(
-  session: AdminSessionRecord,
-  where: Record<string, unknown>,
-): boolean {
-  if (typeof where.id === 'string') {
-    return session.id === where.id;
-  }
-
-  if (where.id && typeof where.id === 'object' && 'not' in where.id) {
-    return session.userId === where.userId && session.id !== where.id.not;
-  }
-
-  if (typeof where.userId === 'string') {
-    return session.userId === where.userId;
-  }
-
-  return false;
-}
-
 function createUniqueConstraintError(): { code: string } {
-  return {
-    code: 'P2002',
-  };
+  return { code: '23505' };
 }

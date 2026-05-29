@@ -2,37 +2,43 @@ import {
   Injectable,
   Logger,
 } from '@nestjs/common';
+import { eq, inArray } from 'drizzle-orm';
+import { DbService } from '../db/db.service';
 import {
+  runtimeIntegrationHealth,
   RuntimeHealthServiceKey,
   RuntimeHealthStatus,
-  RuntimeIntegrationHealth,
-} from '@prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
+} from '../db/schema';
 import {
   RuntimeHealthResponse,
   RuntimeHealthServiceSummary,
 } from './runtime-health.types';
 
+type RuntimeHealthRecord = typeof runtimeIntegrationHealth.$inferSelect;
+type ServiceKey = typeof RuntimeHealthServiceKey[keyof typeof RuntimeHealthServiceKey];
+
 interface RuntimeHealthSnapshot {
   exists: boolean;
-  record: RuntimeIntegrationHealth;
+  record: RuntimeHealthRecord;
 }
 
 @Injectable()
 export class RuntimeHealthService {
   static readonly FAILURE_THRESHOLD = 2;
-  private static readonly SERVICES = [
+  private static readonly SERVICES: ServiceKey[] = [
     RuntimeHealthServiceKey.CATALOG,
     RuntimeHealthServiceKey.STASH,
     RuntimeHealthServiceKey.WHISPARR,
-  ] as const;
+  ];
   private static readonly DEGRADED_FAILURE_THROTTLE_MS = 30_000;
 
   private readonly logger = new Logger(RuntimeHealthService.name);
-  private readonly cache = new Map<RuntimeHealthServiceKey, RuntimeIntegrationHealth>();
+  private readonly cache = new Map<ServiceKey, RuntimeHealthRecord>();
   private loadedAll = false;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly dbService: DbService) {}
+
+  private get db() { return this.dbService.db; }
 
   async getSummary(): Promise<RuntimeHealthResponse> {
     await this.ensureAllLoaded();
@@ -50,10 +56,7 @@ export class RuntimeHealthService {
     };
   }
 
-  async recordFailure(
-    service: RuntimeHealthServiceKey,
-    error: unknown,
-  ): Promise<void> {
+  async recordFailure(service: ServiceKey, error: unknown): Promise<void> {
     const current = await this.getSnapshot(service);
     const now = new Date();
     const message = this.resolveErrorMessage(error);
@@ -75,32 +78,37 @@ export class RuntimeHealthService {
         ? RuntimeHealthStatus.DEGRADED
         : RuntimeHealthStatus.HEALTHY;
 
-    const persisted = await this.prisma.runtimeIntegrationHealth.upsert({
-      where: { service },
-      create: {
+    const [persisted] = await this.db
+      .insert(runtimeIntegrationHealth)
+      .values({
         service,
         status,
         consecutiveFailures,
         lastFailureAt: now,
         lastErrorMessage: message,
         degradedAt: status === RuntimeHealthStatus.DEGRADED ? now : null,
-      },
-      update: {
-        status,
-        consecutiveFailures,
-        lastFailureAt: now,
-        lastErrorMessage: message,
-        degradedAt:
-          status === RuntimeHealthStatus.DEGRADED
-            ? current.record.degradedAt ?? now
-            : null,
-      },
-    });
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: runtimeIntegrationHealth.service,
+        set: {
+          status,
+          consecutiveFailures,
+          lastFailureAt: now,
+          lastErrorMessage: message,
+          degradedAt:
+            status === RuntimeHealthStatus.DEGRADED
+              ? (current.record.degradedAt ?? now)
+              : null,
+          updatedAt: now,
+        },
+      })
+      .returning();
 
     this.cache.set(service, persisted);
   }
 
-  async recordSuccess(service: RuntimeHealthServiceKey): Promise<void> {
+  async recordSuccess(service: ServiceKey): Promise<void> {
     const current = await this.getSnapshot(service);
     if (
       !current.exists ||
@@ -110,25 +118,22 @@ export class RuntimeHealthService {
       return;
     }
 
-    const persisted = await this.prisma.runtimeIntegrationHealth.update({
-      where: { service },
-      data: {
-        status: RuntimeHealthStatus.HEALTHY,
-        consecutiveFailures: 0,
-        lastHealthyAt: new Date(),
-        degradedAt: null,
-      },
-    });
+    const now = new Date();
+    const [persisted] = await this.db
+      .update(runtimeIntegrationHealth)
+      .set({ status: RuntimeHealthStatus.HEALTHY, consecutiveFailures: 0, lastHealthyAt: now, degradedAt: null, updatedAt: now })
+      .where(eq(runtimeIntegrationHealth.service, service))
+      .returning();
 
     this.cache.set(service, persisted);
   }
 
-  async recordManualRecovery(service: RuntimeHealthServiceKey): Promise<void> {
+  async recordManualRecovery(service: ServiceKey): Promise<void> {
     const current = await this.getSnapshot(service);
     const now = new Date();
-    const persisted = await this.prisma.runtimeIntegrationHealth.upsert({
-      where: { service },
-      create: {
+    const [persisted] = await this.db
+      .insert(runtimeIntegrationHealth)
+      .values({
         service,
         status: RuntimeHealthStatus.HEALTHY,
         consecutiveFailures: 0,
@@ -136,68 +141,62 @@ export class RuntimeHealthService {
         lastFailureAt: null,
         lastErrorMessage: null,
         degradedAt: null,
-      },
-      update: {
-        status: RuntimeHealthStatus.HEALTHY,
-        consecutiveFailures: 0,
-        lastHealthyAt: now,
-        lastFailureAt: current.record.lastFailureAt,
-        lastErrorMessage: current.record.lastErrorMessage,
-        degradedAt: null,
-      },
-    });
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: runtimeIntegrationHealth.service,
+        set: {
+          status: RuntimeHealthStatus.HEALTHY,
+          consecutiveFailures: 0,
+          lastHealthyAt: now,
+          lastFailureAt: current.record.lastFailureAt,
+          lastErrorMessage: current.record.lastErrorMessage,
+          degradedAt: null,
+          updatedAt: now,
+        },
+      })
+      .returning();
 
     this.cache.set(service, persisted);
   }
 
-  async clearService(service: RuntimeHealthServiceKey): Promise<void> {
-    await this.prisma.runtimeIntegrationHealth.deleteMany({
-      where: { service },
-    });
+  async clearService(service: ServiceKey): Promise<void> {
+    await this.db.delete(runtimeIntegrationHealth).where(eq(runtimeIntegrationHealth.service, service));
     this.cache.delete(service);
   }
 
   async clearAllServices(): Promise<void> {
-    await this.prisma.runtimeIntegrationHealth.deleteMany({
-      where: {
-        service: {
-          in: [...RuntimeHealthService.SERVICES],
-        },
-      },
-    });
+    await this.db
+      .delete(runtimeIntegrationHealth)
+      .where(inArray(runtimeIntegrationHealth.service, RuntimeHealthService.SERVICES));
 
     for (const service of RuntimeHealthService.SERVICES) {
       this.cache.delete(service);
     }
+    this.loadedAll = false;
   }
 
-  private async getSnapshot(
-    service: RuntimeHealthServiceKey,
-  ): Promise<RuntimeHealthSnapshot> {
+  private async getSnapshot(service: ServiceKey): Promise<RuntimeHealthSnapshot> {
     await this.ensureLoaded(service);
 
     const cached = this.cache.get(service);
     if (cached) {
-      return {
-        exists: true,
-        record: cached,
-      };
+      return { exists: true, record: cached };
     }
 
-    return {
-      exists: false,
-      record: this.buildDefaultRecord(service),
-    };
+    return { exists: false, record: this.buildDefaultRecord(service) };
   }
 
-  private async ensureLoaded(service: RuntimeHealthServiceKey): Promise<void> {
+  private async ensureLoaded(service: ServiceKey): Promise<void> {
     if (this.cache.has(service) || this.loadedAll) {
       return;
     }
 
-    const record = await this.prisma.runtimeIntegrationHealth.findUnique({
-      where: { service },
-    });
+    const [record] = await this.db
+      .select()
+      .from(runtimeIntegrationHealth)
+      .where(eq(runtimeIntegrationHealth.service, service))
+      .limit(1);
     if (record) {
       this.cache.set(service, record);
     }
@@ -208,7 +207,7 @@ export class RuntimeHealthService {
       return;
     }
 
-    const records = await this.prisma.runtimeIntegrationHealth.findMany();
+    const records = await this.db.select().from(runtimeIntegrationHealth);
     for (const record of records) {
       this.cache.set(record.service, record);
     }
@@ -216,9 +215,7 @@ export class RuntimeHealthService {
     this.loadedAll = true;
   }
 
-  private toSummary(
-    service: RuntimeHealthServiceKey,
-  ): RuntimeHealthServiceSummary {
+  private toSummary(service: ServiceKey): RuntimeHealthServiceSummary {
     const record = this.cache.get(service) ?? this.buildDefaultRecord(service);
 
     return {
@@ -233,9 +230,7 @@ export class RuntimeHealthService {
     };
   }
 
-  private buildDefaultRecord(
-    service: RuntimeHealthServiceKey,
-  ): RuntimeIntegrationHealth {
+  private buildDefaultRecord(service: ServiceKey): RuntimeHealthRecord {
     const now = new Date(0);
 
     return {

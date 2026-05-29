@@ -5,20 +5,21 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { and, asc, eq, inArray } from 'drizzle-orm';
+import { IndexingService } from '../indexing/indexing.service';
+import { IntegrationsService } from '../integrations/integrations.service';
+import { DbService } from '../db/db.service';
+import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
+import { withStashImageSize } from '../providers/stashdb/stashdb-image-url.util';
+import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
 import {
   IntegrationStatus,
   IntegrationType,
   MetadataHydrationState,
-  Prisma,
-  SceneIndex,
+  type SceneIndex,
   SceneLifecycle,
-} from '@prisma/client';
-import { IndexingService } from '../indexing/indexing.service';
-import { IntegrationsService } from '../integrations/integrations.service';
-import { PrismaService } from '../prisma/prisma.service';
-import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
-import { withStashImageSize } from '../providers/stashdb/stashdb-image-url.util';
-import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
+  sceneIndex,
+} from '../db/schema';
 import {
   AcquisitionCountsByLifecycleDto,
   AcquisitionSceneItemDto,
@@ -46,8 +47,10 @@ export class AcquisitionService {
     private readonly integrationsService: IntegrationsService,
     private readonly catalogProviderService: CatalogProviderService,
     private readonly whisparrAdapter: WhisparrAdapter,
-    private readonly prisma: PrismaService,
+    private readonly dbService: DbService,
   ) {}
+
+  private get db() { return this.dbService.db; }
 
   async getScenesFeed(
     page = AcquisitionService.DEFAULT_PAGE,
@@ -58,28 +61,19 @@ export class AcquisitionService {
     const where = this.buildWhereClause(lifecycle);
     const [rows, summary, whisparrConfig, catalogProviderType] =
       await Promise.all([
-      this.prisma.sceneIndex.findMany({
-        where,
-        orderBy: [
-          {
-            lifecycleSortOrder: 'asc',
-          },
-          {
-            whisparrQueuePosition: 'asc',
-          },
-          {
-            requestUpdatedAt: 'desc',
-          },
-          {
-            whisparrMovieId: 'asc',
-          },
-          {
-            stashId: 'asc',
-          },
-        ],
-        skip: (page - 1) * perPage,
-        take: perPage,
-      }),
+      this.db
+        .select()
+        .from(sceneIndex)
+        .where(where)
+        .orderBy(
+          asc(sceneIndex.lifecycleSortOrder),
+          asc(sceneIndex.whisparrQueuePosition),
+          asc(sceneIndex.requestUpdatedAt),
+          asc(sceneIndex.whisparrMovieId),
+          asc(sceneIndex.stashId),
+        )
+        .offset((page - 1) * perPage)
+        .limit(perPage),
       this.indexingService.getSceneIndexSummary(),
       this.getWhisparrConfig(),
       this.catalogProviderService.getConfiguredCatalogProviderType(),
@@ -148,20 +142,12 @@ export class AcquisitionService {
     return countsByLifecycle[lifecycle];
   }
 
-  private buildWhereClause(
-    lifecycle: AcquisitionLifecycleFilter,
-  ): Prisma.SceneIndexWhereInput {
+  private buildWhereClause(lifecycle: AcquisitionLifecycleFilter) {
     if (lifecycle === 'ANY') {
-      return {
-        computedLifecycle: {
-          in: AcquisitionService.ACQUISITION_LIFECYCLES,
-        },
-      };
+      return inArray(sceneIndex.computedLifecycle, AcquisitionService.ACQUISITION_LIFECYCLES);
     }
 
-    return {
-      computedLifecycle: lifecycle as SceneLifecycle,
-    };
+    return eq(sceneIndex.computedLifecycle, lifecycle as SceneLifecycle);
   }
 
   private needsMetadataHydration(row: SceneIndex): boolean {

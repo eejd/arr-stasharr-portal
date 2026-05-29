@@ -1,5 +1,5 @@
 import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
-import { RuntimeHealthServiceKey } from '@prisma/client';
+import { RuntimeHealthServiceKey } from '../../db/schema';
 import {
   type CatalogProviderKey,
   findCatalogExternalIdForProvider,

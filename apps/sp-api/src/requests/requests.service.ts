@@ -4,15 +4,16 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { eq } from 'drizzle-orm';
+import { IndexingService } from '../indexing/indexing.service';
+import { IntegrationsService } from '../integrations/integrations.service';
+import { DbService } from '../db/db.service';
 import {
   IntegrationStatus,
   IntegrationType,
-  Request,
-  RequestStatus,
-} from '@prisma/client';
-import { IndexingService } from '../indexing/indexing.service';
-import { IntegrationsService } from '../integrations/integrations.service';
-import { PrismaService } from '../prisma/prisma.service';
+  request as requestTable,
+  type RequestStatus,
+} from '../db/schema';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import { StashdbAdapter } from '../providers/stashdb/stashdb.adapter';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
@@ -28,8 +29,10 @@ export class RequestsService {
     private readonly catalogProviderService: CatalogProviderService,
     private readonly whisparrAdapter: WhisparrAdapter,
     private readonly stashdbAdapter: StashdbAdapter,
-    private readonly prisma: PrismaService,
+    private readonly dbService: DbService,
   ) {}
+
+  private get db() { return this.dbService.db; }
 
   async getRequestOptions(stashId: string): Promise<RequestOptionsDto> {
     const normalizedStashId = stashId.trim();
@@ -238,17 +241,14 @@ export class RequestsService {
     };
   }
 
-  private async upsertLocalRequestRow(stashId: string): Promise<Request> {
-    return this.prisma.request.upsert({
-      where: { stashId },
-      create: {
-        stashId,
-        status: RequestStatus.REQUESTED,
-      },
-      update: {
-        status: RequestStatus.REQUESTED,
-      },
-    });
+  private async upsertLocalRequestRow(stashId: string): Promise<typeof requestTable.$inferSelect> {
+    const now = new Date();
+    const [row] = await this.db
+      .insert(requestTable)
+      .values({ id: crypto.randomUUID(), stashId, status: 'REQUESTED', updatedAt: now })
+      .onConflictDoUpdate({ target: requestTable.stashId, set: { status: 'REQUESTED', updatedAt: now } })
+      .returning();
+    return row;
   }
 
   private async getWhisparrConfig(): Promise<{

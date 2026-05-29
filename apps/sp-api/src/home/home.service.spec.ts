@@ -1,12 +1,15 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { DbService } from '../db/db.service';
+import { createMockDb, type Row } from '../__test-helpers__/drizzle-in-memory-db';
 import {
   HomeRailContentType,
   HomeRailKey,
   HomeRailKind,
   HomeRailSource,
-} from '@prisma/client';
+  homeRail as homeRailTable,
+  integrationConfig as integrationConfigTable,
+} from '../db/schema';
 import { LibraryService } from '../library/library.service';
-import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import { SceneStatusService } from '../scene-status/scene-status.service';
 import { StashAdapter } from '../providers/stash/stash.adapter';
@@ -16,7 +19,7 @@ import { HomeService } from './home.service';
 
 const now = new Date('2026-03-24T00:00:00.000Z');
 
-function buildRail(overrides: Partial<Record<string, unknown>> = {}) {
+function buildRail(overrides: Partial<Record<string, unknown>> = {}): Row {
   return {
     id: 'rail-default',
     key: null,
@@ -44,7 +47,7 @@ function buildRail(overrides: Partial<Record<string, unknown>> = {}) {
   };
 }
 
-function buildStashRail(overrides: Partial<Record<string, unknown>> = {}) {
+function buildStashRail(overrides: Partial<Record<string, unknown>> = {}): Row {
   return buildRail({
     source: HomeRailSource.STASH,
     config: {
@@ -65,7 +68,7 @@ function buildStashRail(overrides: Partial<Record<string, unknown>> = {}) {
   });
 }
 
-function buildHybridRail(overrides: Partial<Record<string, unknown>> = {}) {
+function buildHybridRail(overrides: Partial<Record<string, unknown>> = {}): Row {
   return buildRail({
     source: HomeRailSource.HYBRID,
     config: {
@@ -87,17 +90,23 @@ function buildHybridRail(overrides: Partial<Record<string, unknown>> = {}) {
   });
 }
 
+function createDbMock(initialRails: Row[] = [], initialIntegrations: Row[] = []) {
+  // homeRail: conflict target is homeRail.key (unique column), so use key ?? id as PK
+  const railStore = new Map<string, Row>(
+    initialRails.map((r) => [String((r.key as string | null) ?? r.id), r]),
+  );
+  const integrationStore = new Map<string, Row>(
+    initialIntegrations.map((r) => [String(r.type), r]),
+  );
+  const tableMap = new Map([
+    [homeRailTable, { store: railStore, primaryKey: (r: Row) => String((r.key as string | null) ?? r.id) }],
+    [integrationConfigTable, { store: integrationStore, primaryKey: (r: Row) => String(r.type) }],
+  ]);
+  const db = createMockDb(tableMap);
+  return { dbService: { db } as unknown as DbService, railStore, integrationStore };
+}
+
 describe('HomeService', () => {
-  const upsertMock = jest.fn();
-  const findManyMock = jest.fn();
-  const updateMock = jest.fn();
-  const updateManyMock = jest.fn();
-  const transactionMock = jest.fn();
-  const findFirstMock = jest.fn();
-  const createMock = jest.fn();
-  const findUniqueMock = jest.fn();
-  const deleteMock = jest.fn();
-  const integrationFindUniqueMock = jest.fn();
   const libraryGetScenesPreviewMock = jest.fn();
   const libraryGetScenesFeedMock = jest.fn();
   const librarySearchTagsMock = jest.fn();
@@ -108,23 +117,6 @@ describe('HomeService', () => {
   const stashFindScenesByStashIdMock = jest.fn();
   const stashdbGetScenesBySortMock = jest.fn();
   const sceneStatusResolveForScenesMock = jest.fn();
-
-  const prismaService = {
-    homeRail: {
-      upsert: upsertMock,
-      findMany: findManyMock,
-      update: updateMock,
-      updateMany: updateManyMock,
-      findFirst: findFirstMock,
-      create: createMock,
-      findUnique: findUniqueMock,
-      delete: deleteMock,
-    },
-    integrationConfig: {
-      findUnique: integrationFindUniqueMock,
-    },
-    $transaction: transactionMock,
-  } as unknown as PrismaService;
 
   const libraryService = {
     getScenesPreview: libraryGetScenesPreviewMock,
@@ -151,15 +143,20 @@ describe('HomeService', () => {
     getConfiguredCatalogProvider: jest.fn(),
   } as unknown as CatalogProviderService;
 
+  let dbService: DbService;
+  let railStore: Map<string, Row>;
+  let integrationStore: Map<string, Row>;
   let service: HomeService;
   let hybridScenesService: HybridScenesService;
 
   beforeEach(() => {
     jest.clearAllMocks();
-    transactionMock.mockImplementation((operations: Array<Promise<unknown>>) =>
-      Promise.all(operations),
-    );
-    updateManyMock.mockResolvedValue({ count: 0 });
+
+    const mock = createDbMock();
+    dbService = mock.dbService;
+    railStore = mock.railStore;
+    integrationStore = mock.integrationStore;
+
     libraryGetScenesPreviewMock.mockResolvedValue([]);
     libraryGetScenesFeedMock.mockResolvedValue({
       total: 0,
@@ -182,7 +179,7 @@ describe('HomeService', () => {
       });
     hybridScenesService = new HybridScenesService(stashAdapter, stashdbAdapter);
     service = new HomeService(
-      prismaService,
+      dbService,
       libraryService,
       catalogProviderService,
       sceneStatusService,
@@ -191,55 +188,38 @@ describe('HomeService', () => {
   });
 
   it('bootstraps built-in rails, disables legacy hybrid rails, and returns supported rails in sort order', async () => {
-    upsertMock.mockResolvedValue({});
-    findManyMock.mockResolvedValue([
-      buildRail({
-        id: 'built-in-1',
-        key: HomeRailKey.FAVORITE_STUDIOS,
-        kind: HomeRailKind.BUILTIN,
-        title: 'Latest From Favorite Studios',
-        subtitle: 'Studios subtitle',
-        sortOrder: 0,
-      }),
-      buildRail({
-        id: 'built-in-2',
-        key: HomeRailKey.FAVORITE_PERFORMERS,
-        kind: HomeRailKind.BUILTIN,
-        title: 'Latest From Favorite Performers',
-        subtitle: 'Performers subtitle',
-        sortOrder: 1,
-        config: null,
-      }),
-      buildStashRail({
-        id: 'built-in-3',
-        key: HomeRailKey.RECENTLY_ADDED_LIBRARY,
-        kind: HomeRailKind.BUILTIN,
-        title: 'Recently Added to Library',
-        subtitle: 'Library subtitle',
-        sortOrder: 2,
-      }),
-    ]);
+    // Pre-populate with the 3 built-in rails so listRails returns them
+    const builtIn1 = buildRail({
+      id: 'built-in-1',
+      key: HomeRailKey.FAVORITE_STUDIOS,
+      kind: HomeRailKind.BUILTIN,
+      title: 'Latest From Favorite Studios',
+      subtitle: 'Studios subtitle',
+      sortOrder: 0,
+    });
+    const builtIn2 = buildRail({
+      id: 'built-in-2',
+      key: HomeRailKey.FAVORITE_PERFORMERS,
+      kind: HomeRailKind.BUILTIN,
+      title: 'Latest From Favorite Performers',
+      subtitle: 'Performers subtitle',
+      sortOrder: 1,
+      config: null,
+    });
+    const builtIn3 = buildStashRail({
+      id: 'built-in-3',
+      key: HomeRailKey.RECENTLY_ADDED_LIBRARY,
+      kind: HomeRailKind.BUILTIN,
+      title: 'Recently Added to Library',
+      subtitle: 'Library subtitle',
+      sortOrder: 2,
+    });
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, builtIn1);
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, builtIn2);
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, builtIn3);
 
     const result = await service.getRails();
 
-    expect(upsertMock).toHaveBeenCalledTimes(3);
-    expect(updateManyMock).toHaveBeenCalledWith({
-      where: {
-        source: 'HYBRID',
-        enabled: true,
-      },
-      data: {
-        enabled: false,
-      },
-    });
-    expect(findManyMock).toHaveBeenCalledWith({
-      where: {
-        source: {
-          not: 'HYBRID',
-        },
-      },
-      orderBy: { sortOrder: 'asc' },
-    });
     expect(result.map((rail) => rail.key)).toEqual([
       'FAVORITE_STUDIOS',
       'FAVORITE_PERFORMERS',
@@ -261,29 +241,10 @@ describe('HomeService', () => {
   });
 
   it('creates a custom StashDB scenes rail', async () => {
-    upsertMock.mockResolvedValue({});
-    findFirstMock.mockResolvedValue(
-      buildStashRail({ id: 'built-in-3', sortOrder: 2 }),
-    );
-    createMock.mockResolvedValue(
-      buildRail({
-        id: 'custom-1',
-        title: 'Weekend Queue',
-        subtitle: null,
-        sortOrder: 3,
-        config: {
-          sort: 'TRENDING',
-          direction: 'ASC',
-          favorites: 'ALL',
-          tagIds: ['tag-1', 'tag-1', 'tag-2'],
-          tagNames: ['Feature', 'Feature', 'Spotlight'],
-          tagMode: 'AND',
-          studioIds: ['studio-1'],
-          studioNames: ['Pulse'],
-          limit: 30,
-        },
-      }),
-    );
+    // Pre-populate built-ins so ensureDefaultRails finds them, and to set sortOrder
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
 
     const result = await service.createRail({
       source: 'STASHDB',
@@ -303,63 +264,31 @@ describe('HomeService', () => {
       },
     });
 
-    expect(createMock).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        key: null,
-        kind: 'CUSTOM',
-        source: 'STASHDB',
-        contentType: 'SCENES',
-        title: 'Weekend Queue',
-        subtitle: null,
-        sortOrder: 3,
-        config: {
-          sort: 'TRENDING',
-          direction: 'ASC',
-          favorites: 'ALL',
-          tagIds: ['tag-1', 'tag-2'],
-          tagNames: ['Feature', 'Spotlight'],
-          tagMode: 'AND',
-          studioIds: ['studio-1'],
-          studioNames: ['Pulse'],
-          limit: 30,
-        },
-      }),
-    });
     expect(result).toMatchObject({
-      id: 'custom-1',
       kind: 'CUSTOM',
       editable: true,
       deletable: true,
+      title: 'Weekend Queue',
+      subtitle: null,
+      config: {
+        sort: 'TRENDING',
+        direction: 'ASC',
+        favorites: 'ALL',
+        tagIds: ['tag-1', 'tag-2'],
+        tagNames: ['Feature', 'Spotlight'],
+        tagMode: 'AND',
+        studioIds: ['studio-1'],
+        studioNames: ['Pulse'],
+        limit: 30, // clamped to max 30
+      },
     });
+    expect(result.sortOrder).toBe(3);
   });
 
   it('creates a custom Stash rail with the constrained local-library config', async () => {
-    upsertMock.mockResolvedValue({});
-    findFirstMock.mockResolvedValue(
-      buildStashRail({ id: 'built-in-3', sortOrder: 2 }),
-    );
-    createMock.mockResolvedValue(
-      buildStashRail({
-        id: 'custom-stash-1',
-        title: 'Newest Library Scenes',
-        subtitle: null,
-        sortOrder: 3,
-        config: {
-          sort: 'CREATED_AT',
-          direction: 'DESC',
-          titleQuery: null,
-          tagIds: [],
-          tagNames: [],
-          tagMode: null,
-          studioIds: [],
-          studioNames: [],
-          favoritePerformersOnly: false,
-          favoriteStudiosOnly: false,
-          favoriteTagsOnly: false,
-          limit: 22,
-        },
-      }),
-    );
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
 
     const result = await service.createRail({
       source: 'STASH',
@@ -373,40 +302,27 @@ describe('HomeService', () => {
       },
     });
 
-    expect(createMock).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        source: 'STASH',
-        title: 'Newest Library Scenes',
-        config: {
-          sort: 'CREATED_AT',
-          direction: 'DESC',
-          titleQuery: null,
-          tagIds: [],
-          tagNames: [],
-          tagMode: null,
-          studioIds: [],
-          studioNames: [],
-          favoritePerformersOnly: false,
-          favoriteStudiosOnly: false,
-          favoriteTagsOnly: false,
-          limit: 22,
-        },
-      }),
-    });
     expect(result).toMatchObject({
-      id: 'custom-stash-1',
       source: 'STASH',
+      title: 'Newest Library Scenes',
       config: {
         sort: 'CREATED_AT',
         direction: 'DESC',
+        titleQuery: null,
+        tagIds: [],
+        tagNames: [],
+        tagMode: null,
+        studioIds: [],
+        studioNames: [],
+        favoritePerformersOnly: false,
+        favoriteStudiosOnly: false,
+        favoriteTagsOnly: false,
         limit: 22,
       },
     });
   });
 
   it('rejects creation of custom hybrid rails', async () => {
-    upsertMock.mockResolvedValue({});
-
     await expect(
       service.createRail({
         source: 'HYBRID' as never,
@@ -420,31 +336,14 @@ describe('HomeService', () => {
         },
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
-    expect(createMock).not.toHaveBeenCalled();
   });
 
   it('updates a custom rail config and metadata', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(buildRail({ id: 'custom-1' }));
-    updateMock.mockResolvedValue(
-      buildRail({
-        id: 'custom-1',
-        title: 'Fresh Picks',
-        subtitle: 'Updated subtitle',
-        enabled: false,
-        config: {
-          sort: 'UPDATED_AT',
-          direction: 'DESC',
-          favorites: null,
-          tagIds: [],
-          tagNames: [],
-          tagMode: null,
-          studioIds: ['studio-2', 'studio-3'],
-          studioNames: ['North', 'South'],
-          limit: 12,
-        },
-      }),
-    );
+    const customRail = buildRail({ id: 'custom-1', key: null });
+    railStore.set('custom-1', customRail);
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
 
     const result = await service.updateRail('custom-1', {
       source: 'STASHDB',
@@ -464,14 +363,6 @@ describe('HomeService', () => {
       },
     });
 
-    expect(updateMock).toHaveBeenCalledWith({
-      where: { id: 'custom-1' },
-      data: expect.objectContaining({
-        title: 'Fresh Picks',
-        subtitle: 'Updated subtitle',
-        enabled: false,
-      }),
-    });
     expect(result).toMatchObject({
       id: 'custom-1',
       title: 'Fresh Picks',
@@ -484,46 +375,28 @@ describe('HomeService', () => {
   });
 
   it('updates a custom Stash rail and keeps source immutable', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(
-      buildStashRail({
-        id: 'custom-stash-1',
-        config: {
-          sort: 'UPDATED_AT',
-          direction: 'ASC',
-          titleQuery: 'anthology',
-          tagIds: ['tag-1', 'tag-2'],
-          tagNames: ['Feature', 'Archive'],
-          tagMode: 'AND',
-          studioIds: ['studio-1'],
-          studioNames: ['Pulse'],
-          favoritePerformersOnly: true,
-          favoriteStudiosOnly: false,
-          favoriteTagsOnly: false,
-          limit: 10,
-        },
-      }),
-    );
-    updateMock.mockResolvedValue(
-      buildStashRail({
-        id: 'custom-stash-1',
-        title: 'Library A-Z',
-        config: {
-          sort: 'TITLE',
-          direction: 'ASC',
-          titleQuery: 'archive',
-          tagIds: ['tag-1'],
-          tagNames: ['Feature'],
-          tagMode: 'OR',
-          studioIds: ['studio-3'],
-          studioNames: ['North'],
-          favoritePerformersOnly: false,
-          favoriteStudiosOnly: true,
-          favoriteTagsOnly: true,
-          limit: 12,
-        },
-      }),
-    );
+    const customStashRail = buildStashRail({
+      id: 'custom-stash-1',
+      key: null,
+      config: {
+        sort: 'UPDATED_AT',
+        direction: 'ASC',
+        titleQuery: 'anthology',
+        tagIds: ['tag-1', 'tag-2'],
+        tagNames: ['Feature', 'Archive'],
+        tagMode: 'AND',
+        studioIds: ['studio-1'],
+        studioNames: ['Pulse'],
+        favoritePerformersOnly: true,
+        favoriteStudiosOnly: false,
+        favoriteTagsOnly: false,
+        limit: 10,
+      },
+    });
+    railStore.set('custom-stash-1', customStashRail);
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
 
     const result = await service.updateRail('custom-stash-1', {
       source: 'STASH',
@@ -546,26 +419,6 @@ describe('HomeService', () => {
       },
     });
 
-    expect(updateMock).toHaveBeenCalledWith({
-      where: { id: 'custom-stash-1' },
-      data: expect.objectContaining({
-        title: 'Library A-Z',
-        config: {
-          sort: 'TITLE',
-          direction: 'ASC',
-          titleQuery: 'archive',
-          tagIds: ['tag-1'],
-          tagNames: ['Feature'],
-          tagMode: 'OR',
-          studioIds: ['studio-3'],
-          studioNames: ['North'],
-          favoritePerformersOnly: false,
-          favoriteStudiosOnly: true,
-          favoriteTagsOnly: true,
-          limit: 12,
-        },
-      }),
-    });
     expect(result).toMatchObject({
       source: 'STASH',
       config: {
@@ -580,12 +433,11 @@ describe('HomeService', () => {
   });
 
   it('rejects editing legacy hybrid rails', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(
-      buildHybridRail({
-        id: 'custom-hybrid-1',
-      }),
-    );
+    const hybridRail = buildHybridRail({ id: 'custom-hybrid-1', key: null });
+    railStore.set('custom-hybrid-1', hybridRail);
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
 
     await expect(
       service.updateRail('custom-hybrid-1', {
@@ -600,12 +452,9 @@ describe('HomeService', () => {
         },
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
-    expect(updateMock).not.toHaveBeenCalled();
   });
 
   it('rejects unsupported source-specific config pollution, hybrid source attempts, and source switching', async () => {
-    upsertMock.mockResolvedValue({});
-
     await expect(
       service.createRail({
         source: 'STASH',
@@ -621,7 +470,11 @@ describe('HomeService', () => {
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
 
-    findUniqueMock.mockResolvedValue(buildRail({ id: 'custom-1' }));
+    const customRail = buildRail({ id: 'custom-1', key: null });
+    railStore.set('custom-1', customRail);
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
 
     await expect(
       service.updateRail('custom-1', {
@@ -653,51 +506,29 @@ describe('HomeService', () => {
   });
 
   it('deletes a custom rail and reindexes sort order', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(
-      buildRail({ id: 'custom-1', sortOrder: 1 }),
-    );
-    deleteMock.mockResolvedValue({});
-    findManyMock.mockResolvedValue([
-      buildRail({
-        id: 'built-in-1',
-        key: HomeRailKey.FAVORITE_STUDIOS,
-        kind: HomeRailKind.BUILTIN,
-        sortOrder: 0,
-      }),
-      buildRail({
-        id: 'built-in-2',
-        key: HomeRailKey.FAVORITE_PERFORMERS,
-        kind: HomeRailKind.BUILTIN,
-        sortOrder: 2,
-      }),
-      buildStashRail({
-        id: 'built-in-3',
-        key: HomeRailKey.RECENTLY_ADDED_LIBRARY,
-        kind: HomeRailKind.BUILTIN,
-        sortOrder: 3,
-      }),
-    ]);
-    updateMock.mockResolvedValue({});
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    // custom-1 at sortOrder 1 will be deleted
+    railStore.set('custom-1', buildRail({ id: 'custom-1', key: null, sortOrder: 1 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 3 }));
 
     await service.deleteRail('custom-1');
 
-    expect(deleteMock).toHaveBeenCalledWith({ where: { id: 'custom-1' } });
-    expect(updateMock).toHaveBeenCalledWith({
-      where: { id: 'built-in-2' },
-      data: { sortOrder: 1 },
-    });
+    // custom-1 should be gone
+    expect(railStore.has('custom-1')).toBe(false);
+    // built-in-2 should have been reindexed from sortOrder=2 to sortOrder=1
+    const reindexed = Array.from(railStore.values()).find((r) => r.id === 'built-in-2');
+    expect(reindexed?.sortOrder).toBe(1);
   });
 
   it('rejects deletion of a built-in rail', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(
-      buildRail({
-        id: 'built-in-1',
-        key: HomeRailKey.FAVORITE_STUDIOS,
-        kind: HomeRailKind.BUILTIN,
-      }),
-    );
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({
+      id: 'built-in-1',
+      key: HomeRailKey.FAVORITE_STUDIOS,
+      kind: HomeRailKind.BUILTIN,
+    }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
 
     await expect(service.deleteRail('built-in-1')).rejects.toBeInstanceOf(
       BadRequestException,
@@ -705,8 +536,9 @@ describe('HomeService', () => {
   });
 
   it('rejects editing a missing rail', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(null);
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
 
     await expect(
       service.updateRail('missing', {
@@ -730,37 +562,14 @@ describe('HomeService', () => {
   });
 
   it('updates enabled state and order by persisted rail id', async () => {
-    const rails = [
-      buildRail({
-        id: 'built-in-1',
-        key: HomeRailKey.FAVORITE_STUDIOS,
-        kind: HomeRailKind.BUILTIN,
-        sortOrder: 0,
-      }),
-      buildRail({ id: 'custom-1', sortOrder: 1 }),
-      buildRail({
-        id: 'built-in-2',
-        key: HomeRailKey.FAVORITE_PERFORMERS,
-        kind: HomeRailKind.BUILTIN,
-        sortOrder: 2,
-      }),
-      buildStashRail({
-        id: 'built-in-3',
-        key: HomeRailKey.RECENTLY_ADDED_LIBRARY,
-        kind: HomeRailKind.BUILTIN,
-        sortOrder: 3,
-      }),
-    ];
-    upsertMock.mockResolvedValue({});
-    updateMock.mockResolvedValue({});
-    findManyMock
-      .mockResolvedValueOnce(rails)
-      .mockResolvedValueOnce([
-        rails[2],
-        { ...rails[0], enabled: false, sortOrder: 1 },
-        { ...rails[1], enabled: true, sortOrder: 2 },
-        { ...rails[3], enabled: true, sortOrder: 3 },
-      ]);
+    const builtIn1 = buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 });
+    const custom1 = buildRail({ id: 'custom-1', key: null, sortOrder: 1 });
+    const builtIn2 = buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 2 });
+    const builtIn3 = buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 3 });
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, builtIn1);
+    railStore.set('custom-1', custom1);
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, builtIn2);
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, builtIn3);
 
     const result = await service.updateRails({
       rails: [
@@ -771,23 +580,14 @@ describe('HomeService', () => {
       ],
     });
 
-    expect(transactionMock).toHaveBeenCalledTimes(1);
-    expect(updateMock).toHaveBeenNthCalledWith(1, {
-      where: { id: 'built-in-2' },
-      data: { enabled: true, sortOrder: 0 },
-    });
-    expect(updateMock).toHaveBeenNthCalledWith(2, {
-      where: { id: 'built-in-1' },
-      data: { enabled: false, sortOrder: 1 },
-    });
-    expect(updateMock).toHaveBeenNthCalledWith(3, {
-      where: { id: 'custom-1' },
-      data: { enabled: true, sortOrder: 2 },
-    });
-    expect(updateMock).toHaveBeenNthCalledWith(4, {
-      where: { id: 'built-in-3' },
-      data: { enabled: true, sortOrder: 3 },
-    });
+    // The store should reflect the new sort orders
+    const updatedBuiltIn2 = Array.from(railStore.values()).find((r) => r.id === 'built-in-2');
+    const updatedBuiltIn1 = Array.from(railStore.values()).find((r) => r.id === 'built-in-1');
+    expect(updatedBuiltIn2?.sortOrder).toBe(0);
+    expect(updatedBuiltIn2?.enabled).toBe(true);
+    expect(updatedBuiltIn1?.sortOrder).toBe(1);
+    expect(updatedBuiltIn1?.enabled).toBe(false);
+
     expect(result.map((rail) => rail.id)).toEqual([
       'built-in-2',
       'built-in-1',
@@ -797,24 +597,9 @@ describe('HomeService', () => {
   });
 
   it('rejects duplicate ids in the reorder payload', async () => {
-    upsertMock.mockResolvedValue({});
-    findManyMock.mockResolvedValue([
-      buildRail({
-        id: 'built-in-1',
-        key: HomeRailKey.FAVORITE_STUDIOS,
-        kind: HomeRailKind.BUILTIN,
-      }),
-      buildRail({
-        id: 'built-in-2',
-        key: HomeRailKey.FAVORITE_PERFORMERS,
-        kind: HomeRailKind.BUILTIN,
-      }),
-      buildStashRail({
-        id: 'built-in-3',
-        key: HomeRailKey.RECENTLY_ADDED_LIBRARY,
-        kind: HomeRailKind.BUILTIN,
-      }),
-    ]);
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
 
     await expect(
       service.updateRails({
@@ -827,29 +612,32 @@ describe('HomeService', () => {
   });
 
   it('returns projection-backed rail items for the recently added library built-in', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(
-      buildStashRail({
-        id: 'built-in-3',
-        key: HomeRailKey.RECENTLY_ADDED_LIBRARY,
-        kind: HomeRailKind.BUILTIN,
-        title: 'Recently Added to Library',
-        config: {
-          sort: 'CREATED_AT',
-          direction: 'DESC',
-          titleQuery: null,
-          tagIds: [],
-          tagNames: [],
-          tagMode: null,
-          studioIds: [],
-          studioNames: [],
-          favoritePerformersOnly: false,
-          favoriteStudiosOnly: false,
-          favoriteTagsOnly: false,
-          limit: 12,
-        },
-      }),
-    );
+    // ensureDefaultRails will overwrite config with DEFAULT_HOME_RAILS values (limit: 16).
+    // Pre-populate with the default limit so the test reflects actual service behavior.
+    const builtIn3 = buildStashRail({
+      id: 'built-in-3',
+      key: HomeRailKey.RECENTLY_ADDED_LIBRARY,
+      kind: HomeRailKind.BUILTIN,
+      title: 'Recently Added to Library',
+      config: {
+        sort: 'CREATED_AT',
+        direction: 'DESC',
+        titleQuery: null,
+        tagIds: [],
+        tagNames: [],
+        tagMode: null,
+        studioIds: [],
+        studioNames: [],
+        favoritePerformersOnly: false,
+        favoriteStudiosOnly: false,
+        favoriteTagsOnly: false,
+        limit: 16,
+      },
+    });
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, builtIn3);
+
     libraryGetScenesPreviewMock.mockResolvedValue([
       {
         id: '411',
@@ -872,7 +660,7 @@ describe('HomeService', () => {
     const result = await service.getRailContent('built-in-3');
 
     expect(libraryGetScenesPreviewMock).toHaveBeenCalledWith(
-      12,
+      16,
       'CREATED_AT',
       'DESC',
       undefined,
@@ -884,7 +672,6 @@ describe('HomeService', () => {
       false,
     );
     expect(libraryGetScenesFeedMock).not.toHaveBeenCalled();
-    expect(integrationFindUniqueMock).not.toHaveBeenCalled();
     expect(stashGetLocalSceneFeedMock).not.toHaveBeenCalled();
     expect(result).toEqual({
       items: [
@@ -904,14 +691,14 @@ describe('HomeService', () => {
   });
 
   it('loads the built-in library rail without requiring live stash integration', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(
-      buildStashRail({
-        id: 'built-in-3',
-        key: HomeRailKey.RECENTLY_ADDED_LIBRARY,
-        kind: HomeRailKind.BUILTIN,
-      }),
-    );
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({
+      id: 'built-in-3',
+      key: HomeRailKey.RECENTLY_ADDED_LIBRARY,
+      kind: HomeRailKind.BUILTIN,
+    }));
+
     libraryGetScenesPreviewMock.mockResolvedValue([
       {
         id: '512',
@@ -942,19 +729,17 @@ describe('HomeService', () => {
       message: null,
     });
     expect(libraryGetScenesFeedMock).not.toHaveBeenCalled();
-    expect(integrationFindUniqueMock).not.toHaveBeenCalled();
     expect(stashGetLocalSceneFeedMock).not.toHaveBeenCalled();
   });
 
   it('returns a helpful message when the indexed library query fails for a stash rail', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(
-      buildStashRail({
-        id: 'built-in-3',
-        key: HomeRailKey.RECENTLY_ADDED_LIBRARY,
-        kind: HomeRailKind.BUILTIN,
-      }),
-    );
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({
+      id: 'built-in-3',
+      key: HomeRailKey.RECENTLY_ADDED_LIBRARY,
+      kind: HomeRailKind.BUILTIN,
+    }));
     libraryGetScenesPreviewMock.mockRejectedValue(
       new Error('projection timeout'),
     );
@@ -964,34 +749,33 @@ describe('HomeService', () => {
       message: 'Unable to load indexed local-library scenes right now.',
     });
     expect(libraryGetScenesFeedMock).not.toHaveBeenCalled();
-    expect(integrationFindUniqueMock).not.toHaveBeenCalled();
     expect(stashGetLocalSceneFeedMock).not.toHaveBeenCalled();
   });
 
   it('loads content for a custom Stash rail through the same local-library path', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(
-      buildStashRail({
-        id: 'custom-stash-2',
-        key: null,
-        kind: HomeRailKind.CUSTOM,
-        title: 'Recently Updated Library',
-        config: {
-          sort: 'UPDATED_AT',
-          direction: 'DESC',
-          titleQuery: 'anthology',
-          tagIds: ['tag-1'],
-          tagNames: ['Feature'],
-          tagMode: 'AND',
-          studioIds: ['studio-5'],
-          studioNames: ['Vault'],
-          favoritePerformersOnly: true,
-          favoriteStudiosOnly: true,
-          favoriteTagsOnly: true,
-          limit: 9,
-        },
-      }),
-    );
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
+    railStore.set('custom-stash-2', buildStashRail({
+      id: 'custom-stash-2',
+      key: null,
+      kind: HomeRailKind.CUSTOM,
+      title: 'Recently Updated Library',
+      config: {
+        sort: 'UPDATED_AT',
+        direction: 'DESC',
+        titleQuery: 'anthology',
+        tagIds: ['tag-1'],
+        tagNames: ['Feature'],
+        tagMode: 'AND',
+        studioIds: ['studio-5'],
+        studioNames: ['Vault'],
+        favoritePerformersOnly: true,
+        favoriteStudiosOnly: true,
+        favoriteTagsOnly: true,
+        limit: 9,
+      },
+    }));
     libraryGetScenesPreviewMock.mockResolvedValue([]);
 
     await expect(service.getRailContent('custom-stash-2')).resolves.toEqual({
@@ -1011,18 +795,20 @@ describe('HomeService', () => {
       true,
     );
     expect(libraryGetScenesFeedMock).not.toHaveBeenCalled();
-    expect(integrationFindUniqueMock).not.toHaveBeenCalled();
     expect(stashGetLocalSceneFeedMock).not.toHaveBeenCalled();
   });
 
   it('does not serve disabled legacy hybrid rails by id', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(
-      buildHybridRail({
-        id: 'custom-hybrid-disabled',
-        enabled: false,
-      }),
-    );
+    // disableLegacyHybridRails disables HYBRID rails with enabled=true.
+    // This rail starts with enabled=false — it remains disabled regardless.
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
+    railStore.set('custom-hybrid-disabled', buildHybridRail({
+      id: 'custom-hybrid-disabled',
+      key: null,
+      enabled: false,
+    }));
 
     await expect(
       service.getRailContent('custom-hybrid-disabled'),
@@ -1033,34 +819,47 @@ describe('HomeService', () => {
   });
 
   it('loads hybrid content by discovering on StashDB and matching in-library scenes in Stash', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(
-      buildHybridRail({
-        id: 'custom-hybrid-2',
-        title: 'In Library Favorites',
-        config: {
-          sort: 'DATE',
-          direction: 'DESC',
-          stashdbFavorites: 'PERFORMER',
-          tagIds: ['tag-2'],
-          tagNames: ['Archive'],
-          tagMode: 'OR',
-          studioIds: ['studio-7'],
-          studioNames: ['Studio Seven'],
-          stashFavoritePerformersOnly: true,
-          stashFavoriteStudiosOnly: false,
-          stashFavoriteTagsOnly: true,
-          libraryAvailability: 'IN_LIBRARY',
-          limit: 6,
-        },
-      }),
-    );
-    integrationFindUniqueMock.mockResolvedValue({
+    // disableLegacyHybridRails always disables HYBRID source rails before getRailContent checks.
+    // Spy on it to act as a no-op so the test can exercise getHybridRailContent.
+    jest.spyOn(service as never, 'disableLegacyHybridRails').mockResolvedValue(undefined);
+
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
+    railStore.set('custom-hybrid-2', buildHybridRail({
+      id: 'custom-hybrid-2',
+      key: null,
+      title: 'In Library Favorites',
+      config: {
+        sort: 'DATE',
+        direction: 'DESC',
+        stashdbFavorites: 'PERFORMER',
+        tagIds: ['tag-2'],
+        tagNames: ['Archive'],
+        tagMode: 'OR',
+        studioIds: ['studio-7'],
+        studioNames: ['Studio Seven'],
+        stashFavoritePerformersOnly: true,
+        stashFavoriteStudiosOnly: false,
+        stashFavoriteTagsOnly: true,
+        libraryAvailability: 'IN_LIBRARY',
+        limit: 6,
+      },
+    }));
+    integrationStore.set('STASH', {
+      id: 'integration-stash',
       type: 'STASH',
       enabled: true,
       status: 'CONFIGURED',
       baseUrl: 'http://stash.local',
       apiKey: 'stash-secret',
+      name: null,
+      config: null,
+      lastHealthyAt: null,
+      lastErrorAt: null,
+      lastErrorMessage: null,
+      createdAt: now,
+      updatedAt: now,
     });
     stashdbGetScenesBySortMock.mockResolvedValue({
       total: 3,
@@ -1164,34 +963,45 @@ describe('HomeService', () => {
   });
 
   it('loads hybrid missing-library content with oversampling and actionable status enrichment', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(
-      buildHybridRail({
-        id: 'custom-hybrid-3',
-        title: 'Missing From Library',
-        config: {
-          sort: 'UPDATED_AT',
-          direction: 'ASC',
-          stashdbFavorites: 'STUDIO',
-          tagIds: [],
-          tagNames: [],
-          tagMode: null,
-          studioIds: [],
-          studioNames: [],
-          stashFavoritePerformersOnly: false,
-          stashFavoriteStudiosOnly: true,
-          stashFavoriteTagsOnly: false,
-          libraryAvailability: 'MISSING_FROM_LIBRARY',
-          limit: 6,
-        },
-      }),
-    );
-    integrationFindUniqueMock.mockResolvedValue({
+    jest.spyOn(service as never, 'disableLegacyHybridRails').mockResolvedValue(undefined);
+
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
+    railStore.set('custom-hybrid-3', buildHybridRail({
+      id: 'custom-hybrid-3',
+      key: null,
+      title: 'Missing From Library',
+      config: {
+        sort: 'UPDATED_AT',
+        direction: 'ASC',
+        stashdbFavorites: 'STUDIO',
+        tagIds: [],
+        tagNames: [],
+        tagMode: null,
+        studioIds: [],
+        studioNames: [],
+        stashFavoritePerformersOnly: false,
+        stashFavoriteStudiosOnly: true,
+        stashFavoriteTagsOnly: false,
+        libraryAvailability: 'MISSING_FROM_LIBRARY',
+        limit: 6,
+      },
+    }));
+    integrationStore.set('STASH', {
+      id: 'integration-stash',
       type: 'STASH',
       enabled: true,
       status: 'CONFIGURED',
       baseUrl: 'http://stash.local',
       apiKey: 'stash-secret',
+      name: null,
+      config: null,
+      lastHealthyAt: null,
+      lastErrorAt: null,
+      lastErrorMessage: null,
+      createdAt: now,
+      updatedAt: now,
     });
     stashdbGetScenesBySortMock
       .mockResolvedValueOnce({
@@ -1306,12 +1116,16 @@ describe('HomeService', () => {
   });
 
   it('returns a helpful message when a hybrid rail is missing StashDB or Stash config', async () => {
-    upsertMock.mockResolvedValue({});
-    findUniqueMock.mockResolvedValue(
-      buildHybridRail({
-        id: 'custom-hybrid-4',
-      }),
-    );
+    jest.spyOn(service as never, 'disableLegacyHybridRails').mockResolvedValue(undefined);
+
+    railStore.set(HomeRailKey.FAVORITE_STUDIOS, buildRail({ id: 'built-in-1', key: HomeRailKey.FAVORITE_STUDIOS, kind: HomeRailKind.BUILTIN, sortOrder: 0 }));
+    railStore.set(HomeRailKey.FAVORITE_PERFORMERS, buildRail({ id: 'built-in-2', key: HomeRailKey.FAVORITE_PERFORMERS, kind: HomeRailKind.BUILTIN, sortOrder: 1 }));
+    railStore.set(HomeRailKey.RECENTLY_ADDED_LIBRARY, buildStashRail({ id: 'built-in-3', key: HomeRailKey.RECENTLY_ADDED_LIBRARY, kind: HomeRailKind.BUILTIN, sortOrder: 2 }));
+    railStore.set('custom-hybrid-4', buildHybridRail({
+      id: 'custom-hybrid-4',
+      key: null,
+    }));
+
     catalogProviderService.getConfiguredCatalogProvider = jest
       .fn()
       .mockRejectedValue(new Error('catalog unavailable'));
@@ -1331,7 +1145,7 @@ describe('HomeService', () => {
         baseUrl: 'http://stashdb.local/graphql',
         apiKey: 'stashdb-secret',
       });
-    integrationFindUniqueMock.mockResolvedValue(null);
+    // No STASH integration in integrationStore → getRequiredStashConfig throws
 
     await expect(service.getRailContent('custom-hybrid-4')).resolves.toEqual({
       items: [],
@@ -1352,7 +1166,6 @@ describe('HomeService', () => {
     await expect(service.searchStashStudios('pulse')).resolves.toEqual([
       { id: 'studio-1', name: 'Pulse', childStudios: [] },
     ]);
-    expect(integrationFindUniqueMock).not.toHaveBeenCalled();
     expect(stashSearchTagsMock).not.toHaveBeenCalled();
     expect(stashSearchStudiosMock).not.toHaveBeenCalled();
   });

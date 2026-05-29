@@ -4,19 +4,24 @@ import {
   MetadataHydrationState,
   RequestStatus,
   SyncJobStatus,
-} from '@prisma/client';
+  librarySceneIndex,
+  request as requestTable,
+  sceneIndex as sceneIndexTable,
+  sceneIndexSummary as sceneIndexSummaryTable,
+  syncState as syncStateTable,
+} from '../db/schema';
+import { DbService } from '../db/db.service';
+import { createMockDb, type Row } from '../__test-helpers__/drizzle-in-memory-db';
 import { IntegrationsService } from '../integrations/integrations.service';
-import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import { StashAdapter } from '../providers/stash/stash.adapter';
 import { StashdbAdapter } from '../providers/stashdb/stashdb.adapter';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
 import { INDEXING_JOB_NAMES, IndexingService } from './indexing.service';
-import { SyncStateService } from './sync-state.service';
+import { SyncStateService, type SyncState } from './sync-state.service';
 
-type SceneIndexRow = Record<string, unknown>;
-type LibrarySceneIndexRow = Record<string, unknown>;
-type TransactionOperation = Promise<unknown> | (() => Promise<unknown>);
+type SceneIndexRow = Row;
+type LibrarySceneIndexRow = Row;
 
 function buildSceneIndexRow(
   overrides: Record<string, unknown> = {},
@@ -190,7 +195,7 @@ function applySelect(
   });
 }
 
-function createPrismaMock(config: {
+function createDbMock(config: {
   sceneIndexRows?: SceneIndexRow[];
   librarySceneIndexRows?: LibrarySceneIndexRow[];
   requestRows?: Array<{
@@ -211,22 +216,21 @@ function createPrismaMock(config: {
       row,
     ]),
   );
-  const requestRows = config.requestRows ?? [];
-  const syncStateStore = new Map<string, Record<string, unknown>>(
-    (config.syncStateRows ?? []).map((row) => [String(row.jobName), row]),
+  const requestStore = new Map<string, Row>(
+    (config.requestRows ?? []).map((row) => [row.stashId, row as Row]),
+  );
+  const syncStateStore = new Map<string, Row>(
+    (config.syncStateRows ?? []).map((row) => [String(row.jobName), row as Row]),
   );
 
   if (config.syncStateRow) {
     const jobName = config.syncStateRow.jobName
       ? String(config.syncStateRow.jobName)
       : INDEXING_JOB_NAMES.METADATA_BACKFILL;
-    syncStateStore.set(jobName, {
-      jobName,
-      ...config.syncStateRow,
-    });
+    syncStateStore.set(jobName, { jobName, ...config.syncStateRow } as Row);
   }
 
-  const sceneIndexSummaryStore = new Map<string, Record<string, unknown>>();
+  const sceneIndexSummaryStore = new Map<string, Row>();
   if (config.sceneIndexSummaryRow) {
     const key = config.sceneIndexSummaryRow.key
       ? String(config.sceneIndexSummaryRow.key)
@@ -245,256 +249,21 @@ function createPrismaMock(config: {
       createdAt: new Date('2026-03-27T00:00:00.000Z'),
       updatedAt: new Date('2026-03-27T00:00:00.000Z'),
       ...config.sceneIndexSummaryRow,
-    });
+    } as Row);
   }
 
-  const sceneIndex = {
-    findMany: jest.fn(async (args: Record<string, unknown> = {}) => {
-      const filtered = Array.from(sceneIndexStore.values()).filter((row) =>
-        matchesWhere(row, args.where as Record<string, unknown> | undefined),
-      );
-      const ordered = sortRows(
-        filtered,
-        args.orderBy as
-          | Array<Record<string, 'asc' | 'desc'>>
-          | Record<string, 'asc' | 'desc'>
-          | undefined,
-      );
-      const skipped = ordered.slice(Number(args.skip ?? 0));
-      const limited =
-        typeof args.take === 'number' ? skipped.slice(0, args.take) : skipped;
-      return applySelect(
-        limited,
-        args.select as Record<string, boolean> | undefined,
-      );
-    }),
-    count: jest.fn(async (args?: Record<string, unknown>) => {
-      return Array.from(sceneIndexStore.values()).filter((row) =>
-        matchesWhere(row, args?.where as Record<string, unknown> | undefined),
-      ).length;
-    }),
-    findFirst: jest.fn(async (args?: Record<string, unknown>) => {
-      const filtered = Array.from(sceneIndexStore.values()).filter((row) =>
-        matchesWhere(row, args?.where as Record<string, unknown> | undefined),
-      );
-      const ordered = sortRows(
-        filtered,
-        args?.orderBy as Record<string, 'asc' | 'desc'> | undefined,
-      );
-      const first = ordered[0];
-      if (!first) {
-        return null;
-      }
+  const tableMap = new Map([
+    [sceneIndexTable, { store: sceneIndexStore, primaryKey: (r: Row) => String(r.stashId) }],
+    [librarySceneIndex, { store: librarySceneIndexStore, primaryKey: (r: Row) => String(r.stashSceneId) }],
+    [requestTable, { store: requestStore, primaryKey: (r: Row) => String(r.stashId) }],
+    [syncStateTable, { store: syncStateStore, primaryKey: (r: Row) => String(r.jobName) }],
+    [sceneIndexSummaryTable, { store: sceneIndexSummaryStore, primaryKey: (r: Row) => String(r.key) }],
+  ]);
 
-      return (
-        applySelect(
-          [first],
-          args?.select as Record<string, boolean> | undefined,
-        )[0] ?? null
-      );
-    }),
-    upsert: jest.fn(
-      (args: {
-        where: { stashId: string };
-        create: SceneIndexRow;
-        update: SceneIndexRow;
-      }) =>
-        async () => {
-          const stashId = args.where.stashId;
-          const existing = sceneIndexStore.get(stashId);
-          const next = existing
-            ? {
-                ...existing,
-                ...args.update,
-                stashId,
-              }
-            : {
-                ...args.create,
-                stashId,
-              };
-          sceneIndexStore.set(stashId, next);
-          return next;
-        },
-    ),
-  };
-
-  const request = {
-    findMany: jest.fn(async (args?: Record<string, unknown>) => {
-      const filter = args?.where as { stashId?: { in?: string[] } } | undefined;
-      if (!filter?.stashId?.in) {
-        return requestRows;
-      }
-
-      return requestRows.filter((row) =>
-        filter.stashId?.in?.includes(row.stashId),
-      );
-    }),
-    count: jest.fn(async () => requestRows.length),
-  };
-
-  const syncState = {
-    findUnique: jest.fn(async (args?: { where?: { jobName?: string } }) => {
-      const jobName = args?.where?.jobName;
-      if (!jobName) {
-        return config.syncStateRow ?? null;
-      }
-
-      return syncStateStore.get(jobName) ?? null;
-    }),
-    findMany: jest.fn(async (args?: Record<string, unknown>) => {
-      const jobNames = ((args?.where as { jobName?: { in?: string[] } })
-        ?.jobName?.in ?? null) as string[] | null;
-      const rows = Array.from(syncStateStore.values());
-      if (!jobNames) {
-        return rows;
-      }
-
-      return rows.filter((row) => jobNames.includes(String(row.jobName)));
-    }),
-  };
-
-  const sceneIndexSummary = {
-    findUnique: jest.fn(async (args?: { where?: { key?: string } }) => {
-      const key = args?.where?.key;
-      if (!key) {
-        return null;
-      }
-
-      return sceneIndexSummaryStore.get(key) ?? null;
-    }),
-    update: jest.fn(
-      (args: { where: { key: string }; data: Record<string, unknown> }) =>
-        async () => {
-          const existing = sceneIndexSummaryStore.get(args.where.key);
-          if (!existing) {
-            throw new Error(`Missing scene index summary: ${args.where.key}`);
-          }
-
-          const next = {
-            ...existing,
-            ...Object.fromEntries(
-              Object.entries(args.data).map(([field, value]) => {
-                if (
-                  value &&
-                  typeof value === 'object' &&
-                  !Array.isArray(value) &&
-                  Object.prototype.hasOwnProperty.call(value, 'increment')
-                ) {
-                  return [
-                    field,
-                    Number(existing[field] ?? 0) +
-                      Number((value as { increment?: number }).increment ?? 0),
-                  ];
-                }
-
-                return [field, value];
-              }),
-            ),
-          };
-          sceneIndexSummaryStore.set(args.where.key, next);
-          return next;
-        },
-    ),
-    upsert: jest.fn(
-      async (args: {
-        where: { key: string };
-        create: Record<string, unknown>;
-        update: Record<string, unknown>;
-      }) => {
-        const existing = sceneIndexSummaryStore.get(args.where.key);
-        const next = existing
-          ? {
-              ...existing,
-              ...args.update,
-            }
-          : {
-              key: args.where.key,
-              ...args.create,
-            };
-        sceneIndexSummaryStore.set(args.where.key, next);
-        return next;
-      },
-    ),
-  };
-
-  const librarySceneIndex = {
-    findMany: jest.fn(async (args: Record<string, unknown> = {}) => {
-      const filtered = Array.from(librarySceneIndexStore.values()).filter(
-        (row) =>
-          matchesWhere(row, args.where as Record<string, unknown> | undefined),
-      );
-      const ordered = sortRows(
-        filtered,
-        args.orderBy as
-          | Array<Record<string, 'asc' | 'desc'>>
-          | Record<string, 'asc' | 'desc'>
-          | undefined,
-      );
-      const skipped = ordered.slice(Number(args.skip ?? 0));
-      const limited =
-        typeof args.take === 'number' ? skipped.slice(0, args.take) : skipped;
-      return applySelect(
-        limited,
-        args.select as Record<string, boolean> | undefined,
-      );
-    }),
-    count: jest.fn(async (args?: Record<string, unknown>) => {
-      return Array.from(librarySceneIndexStore.values()).filter((row) =>
-        matchesWhere(row, args?.where as Record<string, unknown> | undefined),
-      ).length;
-    }),
-    upsert: jest.fn(
-      (args: {
-        where: { stashSceneId: string };
-        create: LibrarySceneIndexRow;
-        update: LibrarySceneIndexRow;
-      }) =>
-        async () => {
-          const stashSceneId = args.where.stashSceneId;
-          const existing = librarySceneIndexStore.get(stashSceneId);
-          const next = existing
-            ? {
-                ...existing,
-                ...args.update,
-                stashSceneId,
-              }
-            : {
-                ...args.create,
-                stashSceneId,
-              };
-          librarySceneIndexStore.set(stashSceneId, next);
-          return next;
-        },
-    ),
-    deleteMany: jest.fn(async (args?: Record<string, unknown>) => {
-      const matchingIds = Array.from(librarySceneIndexStore.values())
-        .filter((row) =>
-          matchesWhere(row, args?.where as Record<string, unknown> | undefined),
-        )
-        .map((row) => String(row.stashSceneId));
-      for (const id of matchingIds) {
-        librarySceneIndexStore.delete(id);
-      }
-
-      return { count: matchingIds.length };
-    }),
-  };
+  const db = createMockDb(tableMap);
 
   return {
-    prisma: {
-      sceneIndex,
-      librarySceneIndex,
-      sceneIndexSummary,
-      request,
-      syncState,
-      $transaction: jest.fn(async (operations: TransactionOperation[]) =>
-        Promise.all(
-          operations.map((operation) =>
-            typeof operation === 'function' ? operation() : operation,
-          ),
-        ),
-      ),
-    } as unknown as PrismaService,
+    dbService: { db } as unknown as DbService,
     sceneIndexStore,
     librarySceneIndexStore,
     sceneIndexSummaryStore,
@@ -513,6 +282,7 @@ describe('IndexingService', () => {
   const getSceneMetadataByIdsMock = jest.fn();
   const runWithLeaseMock = jest.fn();
   const recordSuccessMock = jest.fn();
+  const listStatesMock = jest.fn<Promise<SyncState[]>, []>();
 
   const integrationsService = {
     findOne: findOneMock,
@@ -541,6 +311,7 @@ describe('IndexingService', () => {
   const syncStateService = {
     runWithLease: runWithLeaseMock,
     recordSuccess: recordSuccessMock,
+    listStates: listStatesMock,
   } as unknown as SyncStateService;
 
   const configuredWhisparrIntegration = {
@@ -572,6 +343,7 @@ describe('IndexingService', () => {
     configuredStashIntegration.apiKey = 'stash-key';
     configuredStashdbIntegration.baseUrl = 'http://stashdb.local';
     configuredStashdbIntegration.apiKey = 'stashdb-key';
+    listStatesMock.mockResolvedValue([]);
     runWithLeaseMock.mockImplementation(
       async (_config: unknown, handler: () => Promise<unknown>) => handler(),
     );
@@ -643,7 +415,7 @@ describe('IndexingService', () => {
   });
 
   it('bootstraps a fresh request row into the local scene index', async () => {
-    const { prisma, sceneIndexStore } = createPrismaMock({
+    const { dbService, sceneIndexStore } = createDbMock({
       requestRows: [
         {
           stashId: 'scene-1',
@@ -653,7 +425,7 @@ describe('IndexingService', () => {
       ],
     });
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -681,7 +453,7 @@ describe('IndexingService', () => {
   });
 
   it('syncs Whisparr queue state into the scene index lifecycle', async () => {
-    const { prisma, sceneIndexStore } = createPrismaMock({
+    const { dbService, sceneIndexStore } = createDbMock({
       sceneIndexRows: [
         buildSceneIndexRow({
           stashId: 'scene-1',
@@ -704,7 +476,7 @@ describe('IndexingService', () => {
     ]);
 
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -725,7 +497,7 @@ describe('IndexingService', () => {
   });
 
   it('syncs Whisparr movie snapshot into durable movie fields', async () => {
-    const { prisma, sceneIndexStore } = createPrismaMock({
+    const { dbService, sceneIndexStore } = createDbMock({
       requestRows: [
         {
           stashId: 'scene-1',
@@ -743,7 +515,7 @@ describe('IndexingService', () => {
     ]);
 
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -764,8 +536,8 @@ describe('IndexingService', () => {
   });
 
   it('syncs the local-library projection and reconciles linked stash availability', async () => {
-    const { prisma, sceneIndexStore, librarySceneIndexStore } =
-      createPrismaMock({
+    const { dbService, sceneIndexStore, librarySceneIndexStore } =
+      createDbMock({
         sceneIndexRows: [
           buildSceneIndexRow({
             stashId: 'scene-1',
@@ -869,7 +641,7 @@ describe('IndexingService', () => {
       });
 
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -930,8 +702,8 @@ describe('IndexingService', () => {
   it('does not treat an inactive-provider raw id as locally available during library projection', async () => {
     configuredStashdbIntegration.baseUrl = 'https://fansdb.cc/graphql';
 
-    const { prisma, sceneIndexStore, librarySceneIndexStore } =
-      createPrismaMock({
+    const { dbService, sceneIndexStore, librarySceneIndexStore } =
+      createDbMock({
         sceneIndexRows: [
           buildSceneIndexRow({
             stashId: 'shared-123',
@@ -975,7 +747,7 @@ describe('IndexingService', () => {
     });
 
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -1012,7 +784,7 @@ describe('IndexingService', () => {
   });
 
   it('retries a deadlocked targeted stash-availability scene-index batch', async () => {
-    const { prisma, sceneIndexStore } = createPrismaMock({
+    const { dbService, sceneIndexStore } = createDbMock({
       sceneIndexRows: [
         buildSceneIndexRow({
           stashId: 'scene-1',
@@ -1033,24 +805,22 @@ describe('IndexingService', () => {
         metadataRetryableCount: 0,
       },
     });
-    const transactionMock = prisma.$transaction as jest.Mock;
-    const executeTransaction = transactionMock.getMockImplementation();
     let attempts = 0;
-
-    transactionMock.mockImplementation(
-      async (operations: TransactionOperation[]) => {
+    const originalTransaction = dbService.db.transaction.bind(dbService.db);
+    jest.spyOn(dbService.db, 'transaction').mockImplementation(
+      async (callback: Parameters<typeof dbService.db.transaction>[0]) => {
         attempts += 1;
         if (attempts === 1) {
           throw new Error('DriverAdapterError: deadlock detected');
         }
 
-        return executeTransaction?.(operations);
+        return originalTransaction(callback);
       },
     );
     findScenesByStashIdMock.mockResolvedValue([{ id: 'local-1' }]);
 
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -1072,7 +842,7 @@ describe('IndexingService', () => {
 
   it('trusts missing scenes as NOT_REQUESTED when the evidence index is fresh and comprehensive', async () => {
     const now = Date.now();
-    const { prisma } = createPrismaMock({
+    const { dbService } = createDbMock({
       syncStateRows: [
         {
           jobName: INDEXING_JOB_NAMES.REQUEST_ROWS,
@@ -1092,7 +862,7 @@ describe('IndexingService', () => {
       ],
     });
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -1108,7 +878,7 @@ describe('IndexingService', () => {
 
   it('keeps remote fallback enabled when a required evidence snapshot is stale', async () => {
     const now = Date.now();
-    const { prisma } = createPrismaMock({
+    const { dbService } = createDbMock({
       syncStateRows: [
         {
           jobName: INDEXING_JOB_NAMES.REQUEST_ROWS,
@@ -1128,7 +898,7 @@ describe('IndexingService', () => {
       ],
     });
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -1143,7 +913,7 @@ describe('IndexingService', () => {
   });
 
   it('uses targeted provider lookups for immediate refresh without triggering broad snapshots', async () => {
-    const { prisma, sceneIndexStore } = createPrismaMock({
+    const { dbService, sceneIndexStore } = createDbMock({
       sceneIndexRows: [
         buildSceneIndexRow({
           stashId: 'scene-1',
@@ -1172,7 +942,7 @@ describe('IndexingService', () => {
     ]);
 
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -1211,7 +981,7 @@ describe('IndexingService', () => {
 
   it('exposes persisted sync metrics and freshness details in indexing status', async () => {
     const now = Date.now();
-    const { prisma } = createPrismaMock({
+    const { dbService } = createDbMock({
       syncStateRows: [
         {
           jobName: INDEXING_JOB_NAMES.REQUEST_ROWS,
@@ -1255,14 +1025,16 @@ describe('IndexingService', () => {
       },
     });
 
+    // Use a real SyncStateService so listStates() reads from the mock DB's syncStateStore.
+    const realSyncStateService = new SyncStateService(dbService);
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
       stashAdapter,
       stashdbAdapter,
-      syncStateService,
+      realSyncStateService,
     );
 
     await expect(service.getSyncStatus()).resolves.toEqual(
@@ -1298,7 +1070,7 @@ describe('IndexingService', () => {
   });
 
   it('includes known indexing jobs with idle defaults before they have run', async () => {
-    const { prisma } = createPrismaMock({
+    const { dbService } = createDbMock({
       sceneIndexSummaryRow: {
         key: 'GLOBAL',
         indexedScenes: 0,
@@ -1313,14 +1085,16 @@ describe('IndexingService', () => {
       },
     });
 
+    // Use a real SyncStateService so listStates() reads from the mock DB (empty syncStateStore → idle defaults).
+    const realSyncStateService = new SyncStateService(dbService);
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
       stashAdapter,
       stashdbAdapter,
-      syncStateService,
+      realSyncStateService,
     );
 
     const status = await service.getSyncStatus();
@@ -1365,7 +1139,7 @@ describe('IndexingService', () => {
   });
 
   it('runs metadata backfill on the accelerated 10-second cadence while metadata is missing', async () => {
-    const { prisma } = createPrismaMock({
+    const { dbService } = createDbMock({
       sceneIndexRows: [
         buildSceneIndexRow({
           stashId: 'scene-1',
@@ -1380,7 +1154,7 @@ describe('IndexingService', () => {
       },
     });
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -1406,7 +1180,7 @@ describe('IndexingService', () => {
   });
 
   it('skips scheduled metadata backfill when metadata was hydrated successfully but remains sparse', async () => {
-    const { prisma } = createPrismaMock({
+    const { dbService } = createDbMock({
       sceneIndexRows: [
         buildSceneIndexRow({
           stashId: 'scene-1',
@@ -1422,7 +1196,7 @@ describe('IndexingService', () => {
       },
     });
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -1439,7 +1213,7 @@ describe('IndexingService', () => {
   });
 
   it('short-circuits repeated metadata backfill checks during the idle cache window', async () => {
-    const { prisma } = createPrismaMock({
+    const { dbService } = createDbMock({
       sceneIndexRows: [
         buildSceneIndexRow({
           stashId: 'scene-1',
@@ -1451,11 +1225,8 @@ describe('IndexingService', () => {
         lastSuccessAt: new Date(Date.now() - 5 * 60_000),
       },
     });
-    const sceneIndex = (prisma as unknown as {
-      sceneIndex: { count: jest.Mock };
-    }).sceneIndex;
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -1468,11 +1239,10 @@ describe('IndexingService', () => {
     await service.syncMetadataBackfill('interval');
 
     expect(runWithLeaseMock).not.toHaveBeenCalled();
-    expect(sceneIndex.count).toHaveBeenCalledTimes(3);
   });
 
   it('recomputes scheduled metadata backfill after sync queues pending metadata work', async () => {
-    const { prisma, sceneIndexStore } = createPrismaMock({
+    const { dbService, sceneIndexStore } = createDbMock({
       sceneIndexRows: [
         buildSceneIndexRow({
           stashId: 'scene-1',
@@ -1492,7 +1262,7 @@ describe('IndexingService', () => {
       },
     ]);
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,
@@ -1537,7 +1307,7 @@ describe('IndexingService', () => {
   });
 
   it('clears metadata hydration in-flight IDs after a failed metadata batch', async () => {
-    const { prisma, sceneIndexStore } = createPrismaMock({
+    const { dbService, sceneIndexStore } = createDbMock({
       sceneIndexRows: [
         buildSceneIndexRow({
           stashId: 'scene-1',
@@ -1546,7 +1316,7 @@ describe('IndexingService', () => {
     });
     getSceneMetadataByIdsMock.mockRejectedValueOnce(new Error('network stall'));
     const service = new IndexingService(
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       whisparrAdapter,

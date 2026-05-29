@@ -44,10 +44,10 @@ max_attempts="${DATABASE_MIGRATION_MAX_ATTEMPTS:-30}"
 retry_delay_seconds="${DATABASE_MIGRATION_RETRY_DELAY_SECONDS:-2}"
 attempt=1
 
-echo "Applying Prisma migrations"
-while ! /app/node_modules/.bin/prisma migrate deploy --schema /app/prisma/schema.prisma; do
+echo "Applying Drizzle migrations"
+while ! /app/node_modules/.bin/drizzle-kit migrate --config /app/drizzle.config.ts; do
   if [ "$attempt" -ge "$max_attempts" ]; then
-    echo "Prisma migrations did not succeed after ${attempt} attempts" >&2
+    echo "Drizzle migrations did not succeed after ${attempt} attempts" >&2
     exit 1
   fi
 

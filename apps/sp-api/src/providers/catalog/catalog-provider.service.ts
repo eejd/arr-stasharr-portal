@@ -3,7 +3,7 @@ import {
   ConflictException,
   Injectable,
 } from '@nestjs/common';
-import { IntegrationStatus, IntegrationType } from '@prisma/client';
+import { IntegrationStatus, IntegrationType } from '../../db/schema';
 import { IntegrationsService } from '../../integrations/integrations.service';
 import {
   type CatalogProviderIntegrationType,

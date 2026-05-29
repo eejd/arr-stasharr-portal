@@ -1,0 +1,1434 @@
+{
+  "id": "93f5035d-915e-41bb-9ca6-cb9784c19744",
+  "prevId": "00000000-0000-0000-0000-000000000000",
+  "version": "7",
+  "dialect": "postgresql",
+  "tables": {
+    "public.AdminSession": {
+      "name": "AdminSession",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "userId": {
+          "name": "userId",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "sessionVersion": {
+          "name": "sessionVersion",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "expiresAt": {
+          "name": "expiresAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "lastSeenAt": {
+          "name": "lastSeenAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "createdAt": {
+          "name": "createdAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updatedAt": {
+          "name": "updatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "AdminSession_expiresAt_idx": {
+          "name": "AdminSession_expiresAt_idx",
+          "columns": [
+            {
+              "expression": "expiresAt",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "AdminSession_userId_AdminUser_id_fk": {
+          "name": "AdminSession_userId_AdminUser_id_fk",
+          "tableFrom": "AdminSession",
+          "tableTo": "AdminUser",
+          "columnsFrom": [
+            "userId"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.AdminUser": {
+      "name": "AdminUser",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "singletonKey": {
+          "name": "singletonKey",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "username": {
+          "name": "username",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "normalizedUsername": {
+          "name": "normalizedUsername",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "passwordHash": {
+          "name": "passwordHash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "sessionVersion": {
+          "name": "sessionVersion",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 1
+        },
+        "createdAt": {
+          "name": "createdAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updatedAt": {
+          "name": "updatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "AdminUser_singletonKey_unique": {
+          "name": "AdminUser_singletonKey_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "singletonKey"
+          ]
+        },
+        "AdminUser_normalizedUsername_unique": {
+          "name": "AdminUser_normalizedUsername_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "normalizedUsername"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.HomeRail": {
+      "name": "HomeRail",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "key": {
+          "name": "key",
+          "type": "HomeRailKey",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "kind": {
+          "name": "kind",
+          "type": "HomeRailKind",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source": {
+          "name": "source",
+          "type": "HomeRailSource",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "contentType": {
+          "name": "contentType",
+          "type": "HomeRailContentType",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "title": {
+          "name": "title",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subtitle": {
+          "name": "subtitle",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "enabled": {
+          "name": "enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "sortOrder": {
+          "name": "sortOrder",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "config": {
+          "name": "config",
+          "type": "json",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "createdAt": {
+          "name": "createdAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updatedAt": {
+          "name": "updatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "HomeRail_sortOrder_idx": {
+          "name": "HomeRail_sortOrder_idx",
+          "columns": [
+            {
+              "expression": "sortOrder",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "HomeRail_key_unique": {
+          "name": "HomeRail_key_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "key"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.IntegrationConfig": {
+      "name": "IntegrationConfig",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "type": {
+          "name": "type",
+          "type": "IntegrationType",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "enabled": {
+          "name": "enabled",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
+        },
+        "status": {
+          "name": "status",
+          "type": "IntegrationStatus",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'NOT_CONFIGURED'"
+        },
+        "name": {
+          "name": "name",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "baseUrl": {
+          "name": "baseUrl",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "apiKey": {
+          "name": "apiKey",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "config": {
+          "name": "config",
+          "type": "json",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lastHealthyAt": {
+          "name": "lastHealthyAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lastErrorAt": {
+          "name": "lastErrorAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lastErrorMessage": {
+          "name": "lastErrorMessage",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "createdAt": {
+          "name": "createdAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updatedAt": {
+          "name": "updatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "IntegrationConfig_type_unique": {
+          "name": "IntegrationConfig_type_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "type"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.LibrarySceneIndex": {
+      "name": "LibrarySceneIndex",
+      "schema": "",
+      "columns": {
+        "stashSceneId": {
+          "name": "stashSceneId",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "linkedStashId": {
+          "name": "linkedStashId",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "linkedCatalogRefs": {
+          "name": "linkedCatalogRefs",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'"
+        },
+        "title": {
+          "name": "title",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "description": {
+          "name": "description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "imageUrl": {
+          "name": "imageUrl",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "studioId": {
+          "name": "studioId",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "studioName": {
+          "name": "studioName",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "studioImageUrl": {
+          "name": "studioImageUrl",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "performerIds": {
+          "name": "performerIds",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'"
+        },
+        "performerNames": {
+          "name": "performerNames",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'"
+        },
+        "tagIds": {
+          "name": "tagIds",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'"
+        },
+        "tagNames": {
+          "name": "tagNames",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'"
+        },
+        "releaseDate": {
+          "name": "releaseDate",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "duration": {
+          "name": "duration",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "viewUrl": {
+          "name": "viewUrl",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "localCreatedAt": {
+          "name": "localCreatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "localUpdatedAt": {
+          "name": "localUpdatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "hasFavoritePerformer": {
+          "name": "hasFavoritePerformer",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "favoriteStudio": {
+          "name": "favoriteStudio",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "hasFavoriteTag": {
+          "name": "hasFavoriteTag",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": false
+        },
+        "lastSyncedAt": {
+          "name": "lastSyncedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "createdAt": {
+          "name": "createdAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updatedAt": {
+          "name": "updatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "LibrarySceneIndex_linkedStashId_idx": {
+          "name": "LibrarySceneIndex_linkedStashId_idx",
+          "columns": [
+            {
+              "expression": "linkedStashId",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "LibrarySceneIndex_studioId_idx": {
+          "name": "LibrarySceneIndex_studioId_idx",
+          "columns": [
+            {
+              "expression": "studioId",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "LibrarySceneIndex_studioName_idx": {
+          "name": "LibrarySceneIndex_studioName_idx",
+          "columns": [
+            {
+              "expression": "studioName",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "LibrarySceneIndex_title_idx": {
+          "name": "LibrarySceneIndex_title_idx",
+          "columns": [
+            {
+              "expression": "title",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "LibrarySceneIndex_releaseDate_idx": {
+          "name": "LibrarySceneIndex_releaseDate_idx",
+          "columns": [
+            {
+              "expression": "releaseDate",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "LibrarySceneIndex_localCreatedAt_idx": {
+          "name": "LibrarySceneIndex_localCreatedAt_idx",
+          "columns": [
+            {
+              "expression": "localCreatedAt",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "LibrarySceneIndex_localUpdatedAt_idx": {
+          "name": "LibrarySceneIndex_localUpdatedAt_idx",
+          "columns": [
+            {
+              "expression": "localUpdatedAt",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "LibrarySceneIndex_lastSyncedAt_idx": {
+          "name": "LibrarySceneIndex_lastSyncedAt_idx",
+          "columns": [
+            {
+              "expression": "lastSyncedAt",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.Request": {
+      "name": "Request",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "stashId": {
+          "name": "stashId",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "RequestStatus",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'REQUESTED'"
+        },
+        "createdAt": {
+          "name": "createdAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updatedAt": {
+          "name": "updatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {
+        "Request_stashId_unique": {
+          "name": "Request_stashId_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "stashId"
+          ]
+        }
+      },
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.RuntimeIntegrationHealth": {
+      "name": "RuntimeIntegrationHealth",
+      "schema": "",
+      "columns": {
+        "service": {
+          "name": "service",
+          "type": "RuntimeHealthServiceKey",
+          "typeSchema": "public",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "RuntimeHealthStatus",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'HEALTHY'"
+        },
+        "consecutiveFailures": {
+          "name": "consecutiveFailures",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "lastHealthyAt": {
+          "name": "lastHealthyAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lastFailureAt": {
+          "name": "lastFailureAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lastErrorMessage": {
+          "name": "lastErrorMessage",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "degradedAt": {
+          "name": "degradedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "createdAt": {
+          "name": "createdAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updatedAt": {
+          "name": "updatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.SceneIndex": {
+      "name": "SceneIndex",
+      "schema": "",
+      "columns": {
+        "stashId": {
+          "name": "stashId",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "requestStatus": {
+          "name": "requestStatus",
+          "type": "RequestStatus",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "requestUpdatedAt": {
+          "name": "requestUpdatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "title": {
+          "name": "title",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "description": {
+          "name": "description",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "imageUrl": {
+          "name": "imageUrl",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "studioId": {
+          "name": "studioId",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "studioName": {
+          "name": "studioName",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "studioImageUrl": {
+          "name": "studioImageUrl",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "releaseDate": {
+          "name": "releaseDate",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "duration": {
+          "name": "duration",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "whisparrMovieId": {
+          "name": "whisparrMovieId",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "whisparrHasFile": {
+          "name": "whisparrHasFile",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "whisparrQueuePosition": {
+          "name": "whisparrQueuePosition",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "whisparrQueueStatus": {
+          "name": "whisparrQueueStatus",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "whisparrQueueState": {
+          "name": "whisparrQueueState",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "whisparrErrorMessage": {
+          "name": "whisparrErrorMessage",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "stashAvailable": {
+          "name": "stashAvailable",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "computedLifecycle": {
+          "name": "computedLifecycle",
+          "type": "SceneLifecycle",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'NOT_REQUESTED'"
+        },
+        "lifecycleSortOrder": {
+          "name": "lifecycleSortOrder",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 999
+        },
+        "metadataHydrationState": {
+          "name": "metadataHydrationState",
+          "type": "MetadataHydrationState",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'PENDING'"
+        },
+        "metadataLastSyncedAt": {
+          "name": "metadataLastSyncedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "metadataRetryAfterAt": {
+          "name": "metadataRetryAfterAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "whisparrLastSyncedAt": {
+          "name": "whisparrLastSyncedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "stashLastSyncedAt": {
+          "name": "stashLastSyncedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lastSyncedAt": {
+          "name": "lastSyncedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "createdAt": {
+          "name": "createdAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updatedAt": {
+          "name": "updatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {
+        "SceneIndex_lifecycle_idx": {
+          "name": "SceneIndex_lifecycle_idx",
+          "columns": [
+            {
+              "expression": "computedLifecycle",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "lifecycleSortOrder",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "whisparrQueuePosition",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "requestUpdatedAt",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "SceneIndex_requestUpdatedAt_idx": {
+          "name": "SceneIndex_requestUpdatedAt_idx",
+          "columns": [
+            {
+              "expression": "requestUpdatedAt",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "SceneIndex_whisparrMovieId_idx": {
+          "name": "SceneIndex_whisparrMovieId_idx",
+          "columns": [
+            {
+              "expression": "whisparrMovieId",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "SceneIndex_metadataLastSyncedAt_idx": {
+          "name": "SceneIndex_metadataLastSyncedAt_idx",
+          "columns": [
+            {
+              "expression": "metadataLastSyncedAt",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "SceneIndex_whisparrLastSyncedAt_idx": {
+          "name": "SceneIndex_whisparrLastSyncedAt_idx",
+          "columns": [
+            {
+              "expression": "whisparrLastSyncedAt",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "SceneIndex_stashLastSyncedAt_idx": {
+          "name": "SceneIndex_stashLastSyncedAt_idx",
+          "columns": [
+            {
+              "expression": "stashLastSyncedAt",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "SceneIndex_lastSyncedAt_idx": {
+          "name": "SceneIndex_lastSyncedAt_idx",
+          "columns": [
+            {
+              "expression": "lastSyncedAt",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.SceneIndexSummary": {
+      "name": "SceneIndexSummary",
+      "schema": "",
+      "columns": {
+        "key": {
+          "name": "key",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "indexedScenes": {
+          "name": "indexedScenes",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "acquisitionTrackedScenes": {
+          "name": "acquisitionTrackedScenes",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "requestedCount": {
+          "name": "requestedCount",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "downloadingCount": {
+          "name": "downloadingCount",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "importPendingCount": {
+          "name": "importPendingCount",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "failedCount": {
+          "name": "failedCount",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "metadataPendingCount": {
+          "name": "metadataPendingCount",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "metadataRetryableCount": {
+          "name": "metadataRetryableCount",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "lastIndexWriteAt": {
+          "name": "lastIndexWriteAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "createdAt": {
+          "name": "createdAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updatedAt": {
+          "name": "updatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.SyncState": {
+      "name": "SyncState",
+      "schema": "",
+      "columns": {
+        "jobName": {
+          "name": "jobName",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "status": {
+          "name": "status",
+          "type": "SyncJobStatus",
+          "typeSchema": "public",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'IDLE'"
+        },
+        "startedAt": {
+          "name": "startedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "finishedAt": {
+          "name": "finishedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "leaseUntil": {
+          "name": "leaseUntil",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "cursor": {
+          "name": "cursor",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lastError": {
+          "name": "lastError",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lastSuccessAt": {
+          "name": "lastSuccessAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lastDurationMs": {
+          "name": "lastDurationMs",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lastProcessedCount": {
+          "name": "lastProcessedCount",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lastUpdatedCount": {
+          "name": "lastUpdatedCount",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "lastRunReason": {
+          "name": "lastRunReason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "createdAt": {
+          "name": "createdAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        },
+        "updatedAt": {
+          "name": "updatedAt",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    }
+  },
+  "enums": {
+    "public.HomeRailContentType": {
+      "name": "HomeRailContentType",
+      "schema": "public",
+      "values": [
+        "SCENES"
+      ]
+    },
+    "public.HomeRailKey": {
+      "name": "HomeRailKey",
+      "schema": "public",
+      "values": [
+        "FAVORITE_STUDIOS",
+        "FAVORITE_PERFORMERS",
+        "RECENTLY_ADDED_LIBRARY"
+      ]
+    },
+    "public.HomeRailKind": {
+      "name": "HomeRailKind",
+      "schema": "public",
+      "values": [
+        "BUILTIN",
+        "CUSTOM"
+      ]
+    },
+    "public.HomeRailSource": {
+      "name": "HomeRailSource",
+      "schema": "public",
+      "values": [
+        "STASHDB",
+        "STASH",
+        "HYBRID"
+      ]
+    },
+    "public.IntegrationStatus": {
+      "name": "IntegrationStatus",
+      "schema": "public",
+      "values": [
+        "NOT_CONFIGURED",
+        "CONFIGURED",
+        "ERROR"
+      ]
+    },
+    "public.IntegrationType": {
+      "name": "IntegrationType",
+      "schema": "public",
+      "values": [
+        "STASHDB",
+        "FANSDB",
+        "STASH",
+        "WHISPARR"
+      ]
+    },
+    "public.MetadataHydrationState": {
+      "name": "MetadataHydrationState",
+      "schema": "public",
+      "values": [
+        "PENDING",
+        "HYDRATED",
+        "FAILED_RETRYABLE"
+      ]
+    },
+    "public.RequestStatus": {
+      "name": "RequestStatus",
+      "schema": "public",
+      "values": [
+        "REQUESTED",
+        "PROCESSING",
+        "AVAILABLE",
+        "FAILED"
+      ]
+    },
+    "public.RuntimeHealthServiceKey": {
+      "name": "RuntimeHealthServiceKey",
+      "schema": "public",
+      "values": [
+        "CATALOG",
+        "STASH",
+        "WHISPARR"
+      ]
+    },
+    "public.RuntimeHealthStatus": {
+      "name": "RuntimeHealthStatus",
+      "schema": "public",
+      "values": [
+        "HEALTHY",
+        "DEGRADED"
+      ]
+    },
+    "public.SceneLifecycle": {
+      "name": "SceneLifecycle",
+      "schema": "public",
+      "values": [
+        "NOT_REQUESTED",
+        "REQUESTED",
+        "DOWNLOADING",
+        "IMPORT_PENDING",
+        "AVAILABLE",
+        "FAILED"
+      ]
+    },
+    "public.SyncJobStatus": {
+      "name": "SyncJobStatus",
+      "schema": "public",
+      "values": [
+        "IDLE",
+        "RUNNING",
+        "SUCCEEDED",
+        "FAILED"
+      ]
+    }
+  },
+  "schemas": {},
+  "sequences": {},
+  "roles": {},
+  "policies": {},
+  "views": {},
+  "_meta": {
+    "columns": {},
+    "schemas": {},
+    "tables": {}
+  }
+}

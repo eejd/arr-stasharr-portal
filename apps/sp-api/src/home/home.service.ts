@@ -5,17 +5,19 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
+import { and, asc, desc, eq, ne, sql } from 'drizzle-orm';
+import { DbService } from '../db/db.service';
 import {
-  HomeRail,
+  type HomeRail,
   HomeRailContentType,
   HomeRailKey,
   HomeRailKind,
   HomeRailSource,
-  Prisma,
-} from '@prisma/client';
+  homeRail,
+  integrationConfig,
+} from '../db/schema';
 import { LibrarySceneFeedItemDto } from '../library/dto/library-scenes-feed.dto';
 import { LibraryService } from '../library/library.service';
-import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import { type StashdbScene } from '../providers/stashdb/stashdb.adapter';
 import { withStashImageSize } from '../providers/stashdb/stashdb-image-url.util';
@@ -145,12 +147,14 @@ export class HomeService {
   private readonly logger = new Logger(HomeService.name);
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly dbService: DbService,
     private readonly libraryService: LibraryService,
     private readonly catalogProviderService: CatalogProviderService,
     private readonly sceneStatusService: SceneStatusService,
     private readonly hybridScenesService: HybridScenesService,
   ) {}
+
+  private get db() { return this.dbService.db; }
 
   async getRails(): Promise<HomeRailDto[]> {
     await this.ensureUserFacingRailsReady();
@@ -163,17 +167,13 @@ export class HomeService {
     const existingRails = await this.listRails();
     this.validateSubmittedRails(payload, existingRails);
 
-    await this.prisma.$transaction(
-      payload.rails.map((rail, index) =>
-        this.prisma.homeRail.update({
-          where: { id: rail.id },
-          data: {
-            enabled: rail.enabled,
-            sortOrder: index,
-          },
-        }),
-      ),
-    );
+    const now = new Date();
+    for (const [index, rail] of payload.rails.entries()) {
+      await this.db
+        .update(homeRail)
+        .set({ enabled: rail.enabled, sortOrder: index, updatedAt: now })
+        .where(eq(homeRail.id, rail.id));
+    }
 
     return this.getRails();
   }
@@ -181,12 +181,17 @@ export class HomeService {
   async createRail(payload: CreateHomeRailDto): Promise<HomeRailDto> {
     await this.ensureUserFacingRailsReady();
     this.ensureSupportedCustomRailSource(payload.source);
-    const lastRail = await this.prisma.homeRail.findFirst({
-      orderBy: { sortOrder: 'desc' },
-    });
+    const [lastRail] = await this.db
+      .select({ sortOrder: homeRail.sortOrder })
+      .from(homeRail)
+      .orderBy(desc(homeRail.sortOrder))
+      .limit(1);
 
-    const created = await this.prisma.homeRail.create({
-      data: {
+    const now = new Date();
+    const [created] = await this.db
+      .insert(homeRail)
+      .values({
+        id: crypto.randomUUID(),
         key: null,
         kind: HomeRailKind.CUSTOM,
         source: payload.source,
@@ -198,9 +203,10 @@ export class HomeService {
         config: this.normalizeSceneRailConfig(
           payload.source,
           payload.config,
-        ) as unknown as Prisma.InputJsonValue,
-      },
-    });
+        ) as unknown,
+        updatedAt: now,
+      })
+      .returning();
 
     return this.toDto(created);
   }
@@ -223,18 +229,21 @@ export class HomeService {
       );
     }
 
-    const updated = await this.prisma.homeRail.update({
-      where: { id },
-      data: {
+    const now = new Date();
+    const [updated] = await this.db
+      .update(homeRail)
+      .set({
         title: payload.title.trim(),
         subtitle: this.normalizeSubtitle(payload.subtitle),
         enabled: payload.enabled,
         config: this.normalizeSceneRailConfig(
           existingRail.source,
           payload.config,
-        ) as unknown as Prisma.InputJsonValue,
-      },
-    });
+        ) as unknown,
+        updatedAt: now,
+      })
+      .where(eq(homeRail.id, id))
+      .returning();
 
     return this.toDto(updated);
   }
@@ -242,13 +251,17 @@ export class HomeService {
   async deleteRail(id: string): Promise<void> {
     await this.ensureUserFacingRailsReady();
     await this.requireCustomRail(id);
-    await this.prisma.homeRail.delete({ where: { id } });
+    await this.db.delete(homeRail).where(eq(homeRail.id, id));
     await this.reindexSortOrders();
   }
 
   async getRailContent(id: string): Promise<HomeRailContentDto> {
     await this.ensureUserFacingRailsReady();
-    const rail = await this.prisma.homeRail.findUnique({ where: { id } });
+    const [rail] = await this.db
+      .select()
+      .from(homeRail)
+      .where(eq(homeRail.id, id))
+      .limit(1);
     if (!rail) {
       throw new NotFoundException('Home rail not found.');
     }
@@ -310,18 +323,12 @@ export class HomeService {
   }
 
   private async ensureDefaultRails(): Promise<void> {
+    const now = new Date();
     for (const rail of DEFAULT_HOME_RAILS) {
-      await this.prisma.homeRail.upsert({
-        where: { key: rail.key },
-        update: {
-          kind: HomeRailKind.BUILTIN,
-          source: rail.source,
-          contentType: rail.contentType,
-          title: rail.title,
-          subtitle: rail.subtitle,
-          config: rail.config as unknown as Prisma.InputJsonValue,
-        },
-        create: {
+      await this.db
+        .insert(homeRail)
+        .values({
+          id: crypto.randomUUID(),
           key: rail.key,
           kind: HomeRailKind.BUILTIN,
           source: rail.source,
@@ -330,22 +337,29 @@ export class HomeService {
           subtitle: rail.subtitle,
           enabled: rail.enabled,
           sortOrder: rail.sortOrder,
-          config: rail.config as unknown as Prisma.InputJsonValue,
-        },
-      });
+          config: rail.config as unknown,
+          updatedAt: now,
+        })
+        .onConflictDoUpdate({
+          target: homeRail.key,
+          set: {
+            kind: HomeRailKind.BUILTIN,
+            source: rail.source,
+            contentType: rail.contentType,
+            title: rail.title,
+            subtitle: rail.subtitle,
+            config: rail.config as unknown,
+            updatedAt: now,
+          },
+        });
     }
   }
 
   private async disableLegacyHybridRails(): Promise<void> {
-    await this.prisma.homeRail.updateMany({
-      where: {
-        source: HomeRailSource.HYBRID,
-        enabled: true,
-      },
-      data: {
-        enabled: false,
-      },
-    });
+    await this.db
+      .update(homeRail)
+      .set({ enabled: false, updatedAt: new Date() })
+      .where(and(eq(homeRail.source, HomeRailSource.HYBRID), eq(homeRail.enabled, true)));
   }
 
   private async getStashRailContent(
@@ -467,14 +481,11 @@ export class HomeService {
   }
 
   private async listRails(): Promise<HomeRail[]> {
-    return this.prisma.homeRail.findMany({
-      where: {
-        source: {
-          not: HomeRailSource.HYBRID,
-        },
-      },
-      orderBy: { sortOrder: 'asc' },
-    });
+    return this.db
+      .select()
+      .from(homeRail)
+      .where(ne(homeRail.source, HomeRailSource.HYBRID))
+      .orderBy(asc(homeRail.sortOrder));
   }
 
   private validateSubmittedRails(
@@ -501,7 +512,11 @@ export class HomeService {
   }
 
   private async requireCustomRail(id: string): Promise<HomeRail> {
-    const rail = await this.prisma.homeRail.findUnique({ where: { id } });
+    const [rail] = await this.db
+      .select()
+      .from(homeRail)
+      .where(eq(homeRail.id, id))
+      .limit(1);
     if (!rail) {
       throw new NotFoundException('Home rail not found.');
     }
@@ -516,18 +531,16 @@ export class HomeService {
 
   private async reindexSortOrders(): Promise<void> {
     const rails = await this.listRails();
+    const now = new Date();
     const updates = rails
       .map((rail, index) => ({ rail, index }))
-      .filter(({ rail, index }) => rail.sortOrder !== index)
-      .map(({ rail, index }) =>
-        this.prisma.homeRail.update({
-          where: { id: rail.id },
-          data: { sortOrder: index },
-        }),
-      );
+      .filter(({ rail, index }) => rail.sortOrder !== index);
 
-    if (updates.length > 0) {
-      await this.prisma.$transaction(updates);
+    for (const { rail, index } of updates) {
+      await this.db
+        .update(homeRail)
+        .set({ sortOrder: index, updatedAt: now })
+        .where(eq(homeRail.id, rail.id));
     }
   }
 
@@ -1170,9 +1183,11 @@ export class HomeService {
     baseUrl: string;
     apiKey?: string | null;
   }> {
-    const integration = await this.prisma.integrationConfig.findUnique({
-      where: { type: 'STASH' },
-    });
+    const [integration] = await this.db
+      .select()
+      .from(integrationConfig)
+      .where(eq(integrationConfig.type, 'STASH'))
+      .limit(1);
 
     if (!integration) {
       throw new ConflictException('STASH integration is not configured.');

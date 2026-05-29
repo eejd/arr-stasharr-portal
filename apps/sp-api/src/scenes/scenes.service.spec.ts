@@ -1,4 +1,4 @@
-import { IntegrationStatus, IntegrationType } from '@prisma/client';
+import { IntegrationStatus, IntegrationType } from '../db/schema';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import { StashAdapter } from '../providers/stash/stash.adapter';

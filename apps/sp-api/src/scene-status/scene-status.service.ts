@@ -1,12 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
-import {
-  IntegrationStatus,
-  IntegrationType,
-  RequestStatus,
-} from '@prisma/client';
+import { inArray, eq } from 'drizzle-orm';
 import { IndexingService } from '../indexing/indexing.service';
 import { IntegrationsService } from '../integrations/integrations.service';
-import { PrismaService } from '../prisma/prisma.service';
+import { DbService } from '../db/db.service';
 import {
   type CatalogProviderKey,
 } from '../providers/catalog/catalog-provider.util';
@@ -16,6 +12,12 @@ import {
   WhisparrAdapter,
   WhisparrMovieLookupResult,
 } from '../providers/whisparr/whisparr.adapter';
+import {
+  IntegrationStatus,
+  IntegrationType,
+  type RequestStatus,
+  request,
+} from '../db/schema';
 import { SceneStatusDto } from './dto/scene-status.dto';
 import {
   resolveSceneStatus,
@@ -44,12 +46,14 @@ export class SceneStatusService {
 
   constructor(
     private readonly indexingService: IndexingService,
-    private readonly prisma: PrismaService,
+    private readonly dbService: DbService,
     private readonly integrationsService: IntegrationsService,
     private readonly catalogProviderService: CatalogProviderService,
     private readonly stashAdapter: StashAdapter,
     private readonly whisparrAdapter: WhisparrAdapter,
   ) {}
+
+  private get db() { return this.dbService.db; }
 
   async resolveForScene(stashId: string): Promise<SceneStatusDto> {
     const normalized = stashId.trim();
@@ -416,12 +420,13 @@ export class SceneStatusService {
   private async resolveFallbackStatusForScene(
     stashId: string,
   ): Promise<RequestStatus | null> {
-    const request = await this.prisma.request.findUnique({
-      where: { stashId },
-      select: { status: true },
-    });
+    const [row] = await this.db
+      .select({ status: request.status })
+      .from(request)
+      .where(eq(request.stashId, stashId))
+      .limit(1);
 
-    if (!request) {
+    if (!row) {
       this.logger.debug(
         `No fallback Request row found for stashId=${stashId}; returning NOT_REQUESTED.`,
       );
@@ -431,32 +436,25 @@ export class SceneStatusService {
     this.logger.debug(
       `Fallback Request mapping for scene: ${this.safeJson({
         stashId,
-        fallbackRequestStatus: request.status,
+        fallbackRequestStatus: row.status,
       })}`,
     );
 
-    return request.status;
+    return row.status;
   }
 
   private async resolveFallbackStatusesForScenes(
     normalizedIds: string[],
   ): Promise<Map<string, RequestStatus | null>> {
-    const requests = await this.prisma.request.findMany({
-      where: {
-        stashId: {
-          in: normalizedIds,
-        },
-      },
-      select: {
-        stashId: true,
-        status: true,
-      },
-    });
+    const requests = await this.db
+      .select({ stashId: request.stashId, status: request.status })
+      .from(request)
+      .where(inArray(request.stashId, normalizedIds));
 
     const statusById = new Map<string, RequestStatus | null>();
 
-    for (const request of requests) {
-      statusById.set(request.stashId, request.status);
+    for (const req of requests) {
+      statusById.set(req.stashId, req.status);
     }
 
     for (const stashId of normalizedIds) {

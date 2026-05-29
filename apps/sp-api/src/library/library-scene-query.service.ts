@@ -1,6 +1,20 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
+import {
+  and,
+  arrayContains,
+  arrayOverlaps,
+  asc,
+  count,
+  desc,
+  eq,
+  ilike,
+  inArray,
+  max,
+  or,
+  SQL,
+} from 'drizzle-orm';
+import { DbService } from '../db/db.service';
+import { librarySceneIndex } from '../db/schema';
 import {
   LibrarySceneFeedItemDto,
   LibraryScenesFeedDto,
@@ -10,27 +24,6 @@ import {
   LibrarySortDirection,
   LibraryTagMatchMode,
 } from './dto/library-scenes-query.dto';
-
-const librarySceneListSelect =
-  Prisma.validator<Prisma.LibrarySceneIndexSelect>()({
-    stashSceneId: true,
-    linkedStashId: true,
-    title: true,
-    description: true,
-    imageUrl: true,
-    studioId: true,
-    studioName: true,
-    studioImageUrl: true,
-    performerNames: true,
-    releaseDate: true,
-    duration: true,
-    viewUrl: true,
-    localCreatedAt: true,
-  });
-
-type LibrarySceneListRow = Prisma.LibrarySceneIndexGetPayload<{
-  select: typeof librarySceneListSelect;
-}>;
 
 interface LibrarySceneQueryFilters {
   sort?: LibrarySceneSort;
@@ -44,6 +37,22 @@ interface LibrarySceneQueryFilters {
   favoriteTagsOnly?: boolean;
 }
 
+type LibrarySceneListRow = {
+  stashSceneId: string;
+  linkedStashId: string | null;
+  title: string;
+  description: string | null;
+  imageUrl: string | null;
+  studioId: string | null;
+  studioName: string | null;
+  studioImageUrl: string | null;
+  performerNames: string[];
+  releaseDate: string | null;
+  duration: number | null;
+  viewUrl: string;
+  localCreatedAt: Date | null;
+};
+
 @Injectable()
 export class LibrarySceneQueryService {
   static readonly DEFAULT_PAGE = 1;
@@ -52,7 +61,9 @@ export class LibrarySceneQueryService {
   static readonly DEFAULT_DIRECTION: LibrarySortDirection = 'DESC';
   static readonly DEFAULT_TAG_MODE: LibraryTagMatchMode = 'OR';
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly dbService: DbService) {}
+
+  private get db() { return this.dbService.db; }
 
   async getScenesFeed(
     page = LibrarySceneQueryService.DEFAULT_PAGE,
@@ -65,32 +76,47 @@ export class LibrarySceneQueryService {
       normalizedFilters.sort,
       normalizedFilters.direction,
     );
-    const [rows, aggregate] = await Promise.all([
-      this.prisma.librarySceneIndex.findMany({
-        where,
-        orderBy,
-        skip: (page - 1) * perPage,
-        take: perPage,
-        select: librarySceneListSelect,
-      }),
-      this.prisma.librarySceneIndex.aggregate({
-        where,
-        _count: {
-          _all: true,
-        },
-        _max: {
-          lastSyncedAt: true,
-        },
-      }),
+
+    const [rows, [{ total }], [{ latestSyncAt }]] = await Promise.all([
+      this.db
+        .select({
+          stashSceneId: librarySceneIndex.stashSceneId,
+          linkedStashId: librarySceneIndex.linkedStashId,
+          title: librarySceneIndex.title,
+          description: librarySceneIndex.description,
+          imageUrl: librarySceneIndex.imageUrl,
+          studioId: librarySceneIndex.studioId,
+          studioName: librarySceneIndex.studioName,
+          studioImageUrl: librarySceneIndex.studioImageUrl,
+          performerNames: librarySceneIndex.performerNames,
+          releaseDate: librarySceneIndex.releaseDate,
+          duration: librarySceneIndex.duration,
+          viewUrl: librarySceneIndex.viewUrl,
+          localCreatedAt: librarySceneIndex.localCreatedAt,
+        })
+        .from(librarySceneIndex)
+        .where(where)
+        .orderBy(...orderBy)
+        .offset((page - 1) * perPage)
+        .limit(perPage),
+      this.db
+        .select({ total: count() })
+        .from(librarySceneIndex)
+        .where(where),
+      this.db
+        .select({ latestSyncAt: max(librarySceneIndex.lastSyncedAt) })
+        .from(librarySceneIndex)
+        .where(where),
     ]);
-    const total = aggregate._count._all;
+
+    const totalCount = Number(total);
 
     return {
-      total,
+      total: totalCount,
       page,
       perPage,
-      hasMore: page * perPage < total,
-      latestSyncAt: aggregate._max.lastSyncedAt,
+      hasMore: page * perPage < totalCount,
+      latestSyncAt,
       items: rows.map((row) => this.toSceneFeedItem(row)),
     };
   }
@@ -100,15 +126,32 @@ export class LibrarySceneQueryService {
     filters: LibrarySceneQueryFilters = {},
   ): Promise<LibrarySceneFeedItemDto[]> {
     const normalizedFilters = this.normalizeFilters(filters);
-    const rows = await this.prisma.librarySceneIndex.findMany({
-      where: this.buildWhere(normalizedFilters),
-      orderBy: this.buildOrderBy(
-        normalizedFilters.sort,
-        normalizedFilters.direction,
-      ),
-      take: limit,
-      select: librarySceneListSelect,
-    });
+    const where = this.buildWhere(normalizedFilters);
+    const orderBy = this.buildOrderBy(
+      normalizedFilters.sort,
+      normalizedFilters.direction,
+    );
+
+    const rows = await this.db
+      .select({
+        stashSceneId: librarySceneIndex.stashSceneId,
+        linkedStashId: librarySceneIndex.linkedStashId,
+        title: librarySceneIndex.title,
+        description: librarySceneIndex.description,
+        imageUrl: librarySceneIndex.imageUrl,
+        studioId: librarySceneIndex.studioId,
+        studioName: librarySceneIndex.studioName,
+        studioImageUrl: librarySceneIndex.studioImageUrl,
+        performerNames: librarySceneIndex.performerNames,
+        releaseDate: librarySceneIndex.releaseDate,
+        duration: librarySceneIndex.duration,
+        viewUrl: librarySceneIndex.viewUrl,
+        localCreatedAt: librarySceneIndex.localCreatedAt,
+      })
+      .from(librarySceneIndex)
+      .where(where)
+      .orderBy(...orderBy)
+      .limit(limit);
 
     return rows.map((row) => this.toSceneFeedItem(row));
   }
@@ -132,97 +175,73 @@ export class LibrarySceneQueryService {
 
   private buildWhere(
     filters: Required<LibrarySceneQueryFilters> & { query: string },
-  ): Prisma.LibrarySceneIndexWhereInput {
-    const andClauses: Prisma.LibrarySceneIndexWhereInput[] = [];
+  ): SQL | undefined {
+    const conditions: SQL[] = [];
 
     if (filters.query) {
-      andClauses.push({
-        OR: [
-          {
-            title: {
-              contains: filters.query,
-              mode: 'insensitive',
-            },
-          },
-          {
-            description: {
-              contains: filters.query,
-              mode: 'insensitive',
-            },
-          },
-          {
-            studioName: {
-              contains: filters.query,
-              mode: 'insensitive',
-            },
-          },
-        ],
-      });
+      conditions.push(
+        or(
+          ilike(librarySceneIndex.title, `%${filters.query}%`),
+          ilike(librarySceneIndex.description, `%${filters.query}%`),
+          ilike(librarySceneIndex.studioName, `%${filters.query}%`),
+        )!,
+      );
     }
 
     if (filters.tagIds.length > 0) {
-      andClauses.push({
-        tagIds:
-          filters.tagMode === 'AND'
-            ? {
-                hasEvery: filters.tagIds,
-              }
-            : {
-                hasSome: filters.tagIds,
-              },
-      });
+      conditions.push(
+        filters.tagMode === 'AND'
+          ? arrayContains(librarySceneIndex.tagIds, filters.tagIds)
+          : arrayOverlaps(librarySceneIndex.tagIds, filters.tagIds),
+      );
     }
 
     if (filters.studioIds.length > 0) {
-      andClauses.push({
-        studioId: {
-          in: filters.studioIds,
-        },
-      });
+      conditions.push(inArray(librarySceneIndex.studioId, filters.studioIds));
     }
 
     if (filters.favoritePerformersOnly) {
-      andClauses.push({ hasFavoritePerformer: true });
+      conditions.push(eq(librarySceneIndex.hasFavoritePerformer, true));
     }
 
     if (filters.favoriteStudiosOnly) {
-      andClauses.push({ favoriteStudio: true });
+      conditions.push(eq(librarySceneIndex.favoriteStudio, true));
     }
 
     if (filters.favoriteTagsOnly) {
-      andClauses.push({ hasFavoriteTag: true });
+      conditions.push(eq(librarySceneIndex.hasFavoriteTag, true));
     }
 
-    return andClauses.length > 0 ? { AND: andClauses } : {};
+    return conditions.length > 0 ? and(...conditions) : undefined;
   }
 
   private buildOrderBy(
     sort: LibrarySceneSort,
     direction: LibrarySortDirection,
-  ): Prisma.LibrarySceneIndexOrderByWithRelationInput[] {
-    const order: Prisma.SortOrder = direction === 'ASC' ? 'asc' : 'desc';
+  ) {
+    const order = direction === 'ASC' ? asc : desc;
 
     switch (sort) {
       case 'TITLE':
-        return [{ title: order }, { stashSceneId: 'asc' }];
+        return [order(librarySceneIndex.title), asc(librarySceneIndex.stashSceneId)];
       case 'RELEASE_DATE':
         return [
-          { releaseDate: order },
-          { title: 'asc' },
-          { stashSceneId: 'asc' },
+          order(librarySceneIndex.releaseDate),
+          asc(librarySceneIndex.title),
+          asc(librarySceneIndex.stashSceneId),
         ];
       case 'CREATED_AT':
         return [
-          { localCreatedAt: order },
-          { title: 'asc' },
-          { stashSceneId: 'asc' },
+          order(librarySceneIndex.localCreatedAt),
+          asc(librarySceneIndex.title),
+          asc(librarySceneIndex.stashSceneId),
         ];
       case 'UPDATED_AT':
       default:
         return [
-          { localUpdatedAt: order },
-          { title: 'asc' },
-          { stashSceneId: 'asc' },
+          order(librarySceneIndex.localUpdatedAt),
+          asc(librarySceneIndex.title),
+          asc(librarySceneIndex.stashSceneId),
         ];
     }
   }

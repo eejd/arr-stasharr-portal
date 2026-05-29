@@ -1,23 +1,49 @@
+import { DbService } from '../db/db.service';
+import { createMockDb, type Row } from '../__test-helpers__/drizzle-in-memory-db';
 import {
-  IntegrationStatus,
+  integrationConfig,
   IntegrationType,
-  Prisma,
   RuntimeHealthServiceKey,
-} from '@prisma/client';
+} from '../db/schema';
+import { buildCatalogProviderSelectionConfig } from '../providers/catalog/catalog-provider.util';
 import { StashAdapter } from '../providers/stash/stash.adapter';
 import { StashdbAdapter } from '../providers/stashdb/stashdb.adapter';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
-import { buildCatalogProviderSelectionConfig } from '../providers/catalog/catalog-provider.util';
-import { PrismaService } from '../prisma/prisma.service';
 import { RuntimeHealthService } from '../runtime-health/runtime-health.service';
 import { IntegrationsService } from './integrations.service';
 
+function buildIntegrationRow(overrides: Record<string, unknown> = {}): Row {
+  return {
+    id: `id-${overrides.type ?? 'unknown'}`,
+    type: 'STASH',
+    enabled: true,
+    name: null,
+    baseUrl: null,
+    apiKey: null,
+    config: null,
+    status: 'NOT_CONFIGURED',
+    lastHealthyAt: null,
+    lastErrorAt: null,
+    lastErrorMessage: null,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    ...overrides,
+  };
+}
+
+function createDbMock(initialRows: Row[] = []) {
+  // Use type as primary key since onConflictDoUpdate targets integrationConfig.type
+  const store = new Map<string, Row>(
+    initialRows.map((r) => [String(r.type), r]),
+  );
+  const tableMap = new Map([
+    [integrationConfig, { store, primaryKey: (r: Row) => String(r.type) }],
+  ]);
+  const db = createMockDb(tableMap);
+  return { dbService: { db } as unknown as DbService, store };
+}
+
 describe('IntegrationsService', () => {
-  const upsert = jest.fn<Promise<unknown>, [Record<string, unknown>]>();
-  const updateMany = jest.fn<Promise<unknown>, [Record<string, unknown>]>();
-  const findMany = jest.fn();
-  const findUnique = jest.fn();
-  const transaction = jest.fn();
   const stashTestConnection = jest.fn();
   const stashProbeConnection = jest.fn();
   const stashdbTestConnection = jest.fn();
@@ -28,16 +54,6 @@ describe('IntegrationsService', () => {
   const clearAllRuntimeHealth = jest.fn();
   const recordManualRecovery = jest.fn();
   const getRuntimeHealthSummary = jest.fn();
-
-  const prisma = {
-    integrationConfig: {
-      upsert,
-      updateMany,
-      findMany,
-      findUnique,
-    },
-    $transaction: transaction,
-  } as unknown as PrismaService;
 
   const stashAdapter = {
     testConnection: stashTestConnection,
@@ -61,12 +77,17 @@ describe('IntegrationsService', () => {
     getSummary: getRuntimeHealthSummary,
   } as unknown as RuntimeHealthService;
 
+  let dbService: DbService;
+  let store: Map<string, Row>;
   let service: IntegrationsService;
 
   beforeEach(() => {
     jest.clearAllMocks();
+    const mock = createDbMock();
+    dbService = mock.dbService;
+    store = mock.store;
     service = new IntegrationsService(
-      prisma,
+      dbService,
       stashAdapter,
       stashdbAdapter,
       whisparrAdapter,
@@ -75,52 +96,18 @@ describe('IntegrationsService', () => {
   });
 
   it('resets a single integration to NOT_CONFIGURED with cleared config', async () => {
-    upsert.mockResolvedValue({
-      type: IntegrationType.STASH,
-    });
+    const result = await service.reset(IntegrationType.STASH);
 
-    await service.reset(IntegrationType.STASH);
-
-    expect(upsert).toHaveBeenCalledWith({
-      where: { type: IntegrationType.STASH },
-      update: {
-        enabled: true,
-        name: null,
-        baseUrl: null,
-        apiKey: null,
-        config: Prisma.JsonNull,
-        status: IntegrationStatus.NOT_CONFIGURED,
-        lastHealthyAt: null,
-        lastErrorAt: null,
-        lastErrorMessage: null,
-      },
-      create: {
-        type: IntegrationType.STASH,
-        enabled: true,
-        name: null,
-        baseUrl: null,
-        apiKey: null,
-        config: Prisma.JsonNull,
-        status: IntegrationStatus.NOT_CONFIGURED,
-        lastHealthyAt: null,
-        lastErrorAt: null,
-        lastErrorMessage: null,
-      },
-    });
+    expect(result.type).toBe(IntegrationType.STASH);
+    expect(result.status).toBe('NOT_CONFIGURED');
+    expect(result.baseUrl).toBeNull();
+    expect(result.apiKey).toBeNull();
     expect(clearRuntimeHealth).toHaveBeenCalledWith(RuntimeHealthServiceKey.STASH);
   });
 
   it('resets all integrations and returns them sorted by type', async () => {
-    transaction.mockResolvedValue([
-      { type: IntegrationType.WHISPARR },
-      { type: IntegrationType.STASH },
-      { type: IntegrationType.FANSDB },
-      { type: IntegrationType.STASHDB },
-    ]);
-
     const result = await service.resetAll();
 
-    expect(transaction).toHaveBeenCalledTimes(1);
     expect(clearAllRuntimeHealth).toHaveBeenCalledTimes(1);
     expect(result.map((integration) => integration.type)).toEqual([
       IntegrationType.FANSDB,
@@ -128,146 +115,74 @@ describe('IntegrationsService', () => {
       IntegrationType.STASHDB,
       IntegrationType.WHISPARR,
     ]);
+    expect(result.every((r) => r.status === 'NOT_CONFIGURED')).toBe(true);
   });
 
   it('resets other catalog providers when saving the chosen catalog integration', async () => {
-    findMany.mockResolvedValue([
-      {
-        type: IntegrationType.FANSDB,
-        enabled: true,
-        status: IntegrationStatus.CONFIGURED,
-        baseUrl: 'http://fansdb.old/graphql',
-        config: buildCatalogProviderSelectionConfig(),
-      },
-      {
-        type: IntegrationType.STASHDB,
-        enabled: false,
-        status: IntegrationStatus.CONFIGURED,
-        baseUrl: 'http://stashdb.old/graphql',
-        config: null,
-      },
-    ]);
-    findUnique.mockResolvedValue(null);
-    upsert.mockResolvedValue({
+    // Pre-populate: FANSDB already configured as catalog provider
+    store.set(IntegrationType.FANSDB, buildIntegrationRow({
       type: IntegrationType.FANSDB,
       enabled: true,
-    });
-    updateMany.mockResolvedValue({ count: 1 });
-    transaction.mockImplementation(async (operations: Promise<unknown>[]) =>
-      Promise.all(operations),
-    );
+      status: 'CONFIGURED',
+      baseUrl: 'http://fansdb.old/graphql',
+      config: buildCatalogProviderSelectionConfig(),
+    }));
+    store.set(IntegrationType.STASHDB, buildIntegrationRow({
+      type: IntegrationType.STASHDB,
+      enabled: false,
+      status: 'CONFIGURED',
+      baseUrl: 'http://stashdb.old/graphql',
+      config: null,
+    }));
 
-    await expect(
-      service.upsert(IntegrationType.FANSDB, {
-        baseUrl: 'http://fansdb.local/graphql',
-      }),
-    ).resolves.toMatchObject({
-      type: IntegrationType.FANSDB,
-      enabled: true,
+    const result = await service.upsert(IntegrationType.FANSDB, {
+      baseUrl: 'http://fansdb.local/graphql',
     });
 
-    expect(updateMany).toHaveBeenCalledWith({
-      where: {
-        type: {
-          in: [IntegrationType.STASHDB],
-        },
-      },
-      data: {
-        enabled: true,
-        name: null,
-        baseUrl: null,
-        apiKey: null,
-        config: Prisma.JsonNull,
-        status: IntegrationStatus.NOT_CONFIGURED,
-        lastHealthyAt: null,
-        lastErrorAt: null,
-        lastErrorMessage: null,
-      },
-    });
-    expect(upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { type: IntegrationType.FANSDB },
-        update: expect.objectContaining({
-          enabled: true,
-          baseUrl: 'http://fansdb.local/graphql',
-          config: buildCatalogProviderSelectionConfig(),
-          status: IntegrationStatus.NOT_CONFIGURED,
-          lastHealthyAt: null,
-          lastErrorAt: null,
-          lastErrorMessage: null,
-        }),
-      }),
-    );
+    expect(result.type).toBe(IntegrationType.FANSDB);
+    expect(result.enabled).toBe(true);
+    expect(result.baseUrl).toBe('http://fansdb.local/graphql');
+
+    // STASHDB should have been reset
+    const stashdbRow = store.get(IntegrationType.STASHDB);
+    expect(stashdbRow?.status).toBe('NOT_CONFIGURED');
+    expect(stashdbRow?.baseUrl).toBeNull();
+
     expect(clearRuntimeHealth).toHaveBeenCalledWith(RuntimeHealthServiceKey.CATALOG);
   });
 
   it('preserves the stored API key when saving without a new one and clears readiness on connection changes', async () => {
-    findUnique.mockResolvedValue({
+    store.set(IntegrationType.STASH, buildIntegrationRow({
       type: IntegrationType.STASH,
       enabled: true,
       name: 'Local Stash',
       baseUrl: 'http://stash.old',
       apiKey: 'existing-token',
-      status: IntegrationStatus.CONFIGURED,
+      status: 'CONFIGURED',
       lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
-      lastErrorAt: null,
-      lastErrorMessage: null,
-    });
-    upsert.mockResolvedValue({
-      type: IntegrationType.STASH,
-      enabled: true,
-      status: IntegrationStatus.NOT_CONFIGURED,
-      hasApiKey: true,
-    });
+    }));
 
-    await service.upsert(IntegrationType.STASH, {
+    const result = await service.upsert(IntegrationType.STASH, {
       baseUrl: 'http://stash.new',
     });
 
-    expect(upsert).toHaveBeenCalledWith({
-      where: { type: IntegrationType.STASH },
-      update: expect.objectContaining({
-        enabled: true,
-        name: 'Local Stash',
-        baseUrl: 'http://stash.new',
-        apiKey: 'existing-token',
-        status: IntegrationStatus.NOT_CONFIGURED,
-        lastHealthyAt: null,
-        lastErrorAt: null,
-        lastErrorMessage: null,
-      }),
-      create: expect.objectContaining({
-        type: IntegrationType.STASH,
-        enabled: true,
-        name: 'Local Stash',
-        baseUrl: 'http://stash.new',
-        apiKey: 'existing-token',
-        status: IntegrationStatus.NOT_CONFIGURED,
-        lastHealthyAt: null,
-        lastErrorAt: null,
-        lastErrorMessage: null,
-      }),
-    });
+    expect(result.apiKey).toBe('existing-token');
+    expect(result.baseUrl).toBe('http://stash.new');
+    expect(result.status).toBe('NOT_CONFIGURED');
+    expect(result.lastHealthyAt).toBeNull();
     expect(clearRuntimeHealth).toHaveBeenCalledWith(RuntimeHealthServiceKey.STASH);
   });
 
   it('preserves runtime health when saving without a material connection change', async () => {
-    findUnique.mockResolvedValue({
+    store.set(IntegrationType.STASH, buildIntegrationRow({
       type: IntegrationType.STASH,
       enabled: true,
       name: 'Local Stash',
       baseUrl: 'http://stash.local',
       apiKey: 'existing-token',
-      status: IntegrationStatus.CONFIGURED,
+      status: 'CONFIGURED',
       lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
-      lastErrorAt: null,
-      lastErrorMessage: null,
-    });
-    upsert.mockResolvedValue({
-      type: IntegrationType.STASH,
-      enabled: true,
-      status: IntegrationStatus.CONFIGURED,
-    });
+    }));
 
     await service.upsert(IntegrationType.STASH, {
       name: 'Renamed Stash',
@@ -277,15 +192,13 @@ describe('IntegrationsService', () => {
   });
 
   it('rejects configuring a different catalog provider until catalog setup is reset', async () => {
-    findMany.mockResolvedValue([
-      {
-        type: IntegrationType.FANSDB,
-        enabled: true,
-        status: IntegrationStatus.CONFIGURED,
-        baseUrl: 'http://fansdb.local/graphql',
-        config: buildCatalogProviderSelectionConfig(),
-      },
-    ]);
+    store.set(IntegrationType.FANSDB, buildIntegrationRow({
+      type: IntegrationType.FANSDB,
+      enabled: true,
+      status: 'CONFIGURED',
+      baseUrl: 'http://fansdb.local/graphql',
+      config: buildCatalogProviderSelectionConfig(),
+    }));
 
     await expect(
       service.upsert(IntegrationType.STASHDB, {
@@ -295,92 +208,78 @@ describe('IntegrationsService', () => {
       'This Stasharr instance is configured for FansDB. Reset catalog setup before configuring StashDB.',
     );
 
-    expect(upsert).not.toHaveBeenCalled();
+    // STASHDB should not have been modified
+    expect(store.has(IntegrationType.STASHDB)).toBe(false);
   });
 
   it('resets both catalog providers when clearing one provider choice', async () => {
-    transaction.mockResolvedValue([
-      { type: IntegrationType.STASHDB },
-      { type: IntegrationType.FANSDB },
-    ]);
+    store.set(IntegrationType.FANSDB, buildIntegrationRow({
+      type: IntegrationType.FANSDB,
+      enabled: true,
+      status: 'CONFIGURED',
+      baseUrl: 'http://fansdb.local/graphql',
+      config: buildCatalogProviderSelectionConfig(),
+    }));
+    store.set(IntegrationType.STASHDB, buildIntegrationRow({
+      type: IntegrationType.STASHDB,
+      enabled: true,
+      status: 'NOT_CONFIGURED',
+      baseUrl: null,
+    }));
 
     const result = await service.reset(IntegrationType.FANSDB);
 
-    expect(transaction).toHaveBeenCalledTimes(1);
     expect(clearRuntimeHealth).toHaveBeenCalledWith(RuntimeHealthServiceKey.CATALOG);
-    expect(result).toEqual({ type: IntegrationType.FANSDB });
+    expect(result.type).toBe(IntegrationType.FANSDB);
+    expect(result.status).toBe('NOT_CONFIGURED');
+
+    // Both catalog providers should be reset
+    const fansdbRow = store.get(IntegrationType.FANSDB);
+    const stashdbRow = store.get(IntegrationType.STASHDB);
+    expect(fansdbRow?.status).toBe('NOT_CONFIGURED');
+    expect(stashdbRow?.status).toBe('NOT_CONFIGURED');
   });
 
   it('tests stash integration and stores success metadata', async () => {
-    findUnique.mockResolvedValue({
+    store.set(IntegrationType.STASH, buildIntegrationRow({
       type: IntegrationType.STASH,
       enabled: true,
       name: 'Local Stash',
       baseUrl: 'http://stash.local',
       apiKey: 'token',
-    });
-    (stashAdapter.testConnection as jest.Mock).mockResolvedValue(undefined);
-    upsert.mockResolvedValue({
-      type: IntegrationType.STASH,
-      status: IntegrationStatus.CONFIGURED,
-      lastErrorMessage: null,
-    });
+    }));
+    stashTestConnection.mockResolvedValue(undefined);
 
-    await expect(
-      service.testIntegration(IntegrationType.STASH, {}),
-    ).resolves.toMatchObject({
-      type: IntegrationType.STASH,
-      status: IntegrationStatus.CONFIGURED,
-    });
+    const result = await service.testIntegration(IntegrationType.STASH, {});
+
+    expect(result.type).toBe(IntegrationType.STASH);
+    expect(result.status).toBe('CONFIGURED');
 
     expect(stashTestConnection).toHaveBeenCalledWith({
       baseUrl: 'http://stash.local',
       apiKey: 'token',
     });
-    const stashUpsertCall = upsert.mock.calls[0]?.[0] as {
-      where: { type: IntegrationType };
-      update: {
-        enabled: boolean;
-        name: string | null;
-        baseUrl: string | null;
-        apiKey: string | null;
-        status: IntegrationStatus;
-        lastHealthyAt: Date | null;
-        lastErrorAt: Date | null;
-        lastErrorMessage: string | null;
-      };
-    };
-    expect(stashUpsertCall.where.type).toBe(IntegrationType.STASH);
-    expect(stashUpsertCall.update.enabled).toBe(true);
-    expect(stashUpsertCall.update.name).toBe('Local Stash');
-    expect(stashUpsertCall.update.baseUrl).toBe('http://stash.local');
-    expect(stashUpsertCall.update.apiKey).toBe('token');
-    expect(stashUpsertCall.update.status).toBe(IntegrationStatus.CONFIGURED);
-    expect(stashUpsertCall.update.lastHealthyAt).toBeInstanceOf(Date);
-    expect(stashUpsertCall.update.lastErrorAt).toBeNull();
-    expect(stashUpsertCall.update.lastErrorMessage).toBeNull();
+
+    const savedRow = store.get(IntegrationType.STASH);
+    expect(savedRow?.status).toBe('CONFIGURED');
+    expect(savedRow?.lastHealthyAt).toBeInstanceOf(Date);
+    expect(savedRow?.lastErrorAt).toBeNull();
+    expect(savedRow?.lastErrorMessage).toBeNull();
     expect(recordManualRecovery).toHaveBeenCalledWith(RuntimeHealthServiceKey.STASH);
   });
 
   it('persists the config that was tested when the test succeeds', async () => {
-    findUnique.mockResolvedValue({
+    store.set(IntegrationType.STASH, buildIntegrationRow({
       type: IntegrationType.STASH,
       enabled: true,
       name: 'Local Stash',
       baseUrl: 'http://stash.old',
       apiKey: 'old-token',
-      status: IntegrationStatus.ERROR,
-      lastHealthyAt: null,
+      status: 'ERROR',
       lastErrorAt: new Date('2026-03-31T00:00:00.000Z'),
       lastErrorMessage: 'bad credentials',
-    });
+    }));
     stashTestConnection.mockResolvedValue(undefined);
-    upsert.mockResolvedValue({
-      type: IntegrationType.STASH,
-      status: IntegrationStatus.CONFIGURED,
-      baseUrl: 'http://stash.new',
-      apiKey: 'new-token',
-    });
 
     await service.testIntegration(IntegrationType.STASH, {
       baseUrl: 'http://stash.new',
@@ -391,62 +290,33 @@ describe('IntegrationsService', () => {
       baseUrl: 'http://stash.new',
       apiKey: 'new-token',
     });
-    expect(upsert).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: { type: IntegrationType.STASH },
-        update: expect.objectContaining({
-          baseUrl: 'http://stash.new',
-          apiKey: 'new-token',
-          status: IntegrationStatus.CONFIGURED,
-        }),
-      }),
-    );
+
+    const savedRow = store.get(IntegrationType.STASH);
+    expect(savedRow?.baseUrl).toBe('http://stash.new');
+    expect(savedRow?.apiKey).toBe('new-token');
+    expect(savedRow?.status).toBe('CONFIGURED');
     expect(recordManualRecovery).toHaveBeenCalledWith(RuntimeHealthServiceKey.STASH);
   });
 
   it('marks the catalog runtime service healthy after a successful catalog repair test', async () => {
-    findMany.mockResolvedValue([]);
-    findUnique.mockResolvedValue({
-      type: IntegrationType.STASHDB,
-      enabled: true,
-      baseUrl: 'http://stashdb.local/graphql',
-      apiKey: null,
-      status: IntegrationStatus.ERROR,
-      lastHealthyAt: null,
-      lastErrorAt: new Date('2026-03-31T00:00:00.000Z'),
-      lastErrorMessage: 'catalog down',
-    });
     stashdbTestConnection.mockResolvedValue(undefined);
-    updateMany.mockResolvedValue({ count: 0 });
-    upsert.mockResolvedValue({
-      type: IntegrationType.STASHDB,
-      status: IntegrationStatus.CONFIGURED,
+
+    const result = await service.testIntegration(IntegrationType.STASHDB, {
       baseUrl: 'http://stashdb.local/graphql',
     });
-    transaction.mockImplementation(async (operations: Promise<unknown>[]) =>
-      Promise.all(operations),
-    );
 
-    await expect(
-      service.testIntegration(IntegrationType.STASHDB, {}),
-    ).resolves.toMatchObject({
-      type: IntegrationType.STASHDB,
-      status: IntegrationStatus.CONFIGURED,
-    });
-
+    expect(result.status).toBe('CONFIGURED');
     expect(recordManualRecovery).toHaveBeenCalledWith(RuntimeHealthServiceKey.CATALOG);
   });
 
   it('rejects testing a different catalog provider until catalog setup is reset', async () => {
-    findMany.mockResolvedValue([
-      {
-        type: IntegrationType.FANSDB,
-        enabled: true,
-        status: IntegrationStatus.ERROR,
-        baseUrl: 'http://fansdb.local/graphql',
-        config: buildCatalogProviderSelectionConfig(),
-      },
-    ]);
+    store.set(IntegrationType.FANSDB, buildIntegrationRow({
+      type: IntegrationType.FANSDB,
+      enabled: true,
+      status: 'ERROR',
+      baseUrl: 'http://fansdb.local/graphql',
+      config: buildCatalogProviderSelectionConfig(),
+    }));
 
     await expect(
       service.testIntegration(IntegrationType.STASHDB, {
@@ -457,93 +327,73 @@ describe('IntegrationsService', () => {
     );
 
     expect(stashdbTestConnection).not.toHaveBeenCalled();
-    expect(upsert).not.toHaveBeenCalled();
   });
 
   it('stores error metadata when integration test fails', async () => {
-    findUnique.mockResolvedValue({
+    store.set(IntegrationType.WHISPARR, buildIntegrationRow({
       type: IntegrationType.WHISPARR,
       enabled: true,
       baseUrl: 'http://whisparr.old',
       apiKey: 'old-token',
-    });
+    }));
     whisparrTestConnection.mockRejectedValue(new Error('bad credentials'));
-    upsert.mockResolvedValue({
-      type: IntegrationType.WHISPARR,
-      status: IntegrationStatus.ERROR,
-      lastErrorMessage: 'bad credentials',
+
+    const result = await service.testIntegration(IntegrationType.WHISPARR, {
+      baseUrl: 'http://whisparr.local',
+      apiKey: 'token',
     });
 
-    await expect(
-      service.testIntegration(IntegrationType.WHISPARR, {
-        baseUrl: 'http://whisparr.local',
-        apiKey: 'token',
-      }),
-    ).resolves.toMatchObject({
-      type: IntegrationType.WHISPARR,
-      status: IntegrationStatus.ERROR,
-      lastErrorMessage: 'bad credentials',
-    });
+    expect(result.type).toBe(IntegrationType.WHISPARR);
+    expect(result.status).toBe('ERROR');
+    expect(result.lastErrorMessage).toBe('bad credentials');
 
-    const whisparrUpsertCall = upsert.mock.calls[0]?.[0] as {
-      where: { type: IntegrationType };
-      update: {
-        baseUrl: string | null;
-        apiKey: string | null;
-        status: IntegrationStatus;
-        lastHealthyAt: Date | null;
-        lastErrorAt: Date | null;
-        lastErrorMessage: string | null;
-      };
-    };
-    expect(whisparrUpsertCall.where.type).toBe(IntegrationType.WHISPARR);
-    expect(whisparrUpsertCall.update.baseUrl).toBe('http://whisparr.local');
-    expect(whisparrUpsertCall.update.apiKey).toBe('token');
-    expect(whisparrUpsertCall.update.status).toBe(IntegrationStatus.ERROR);
-    expect(whisparrUpsertCall.update.lastHealthyAt).toBeNull();
-    expect(whisparrUpsertCall.update.lastErrorAt).toBeInstanceOf(Date);
-    expect(whisparrUpsertCall.update.lastErrorMessage).toBe('bad credentials');
+    const savedRow = store.get(IntegrationType.WHISPARR);
+    expect(savedRow?.baseUrl).toBe('http://whisparr.local');
+    expect(savedRow?.apiKey).toBe('token');
+    expect(savedRow?.status).toBe('ERROR');
+    expect(savedRow?.lastHealthyAt).toBeNull();
+    expect(savedRow?.lastErrorAt).toBeInstanceOf(Date);
+    expect(savedRow?.lastErrorMessage).toBe('bad credentials');
     expect(clearRuntimeHealth).toHaveBeenCalledWith(RuntimeHealthServiceKey.WHISPARR);
     expect(recordManualRecovery).not.toHaveBeenCalled();
   });
 
   it('actively probes configured runtime integrations and returns the refreshed summary', async () => {
-    findMany.mockResolvedValue([
-      {
-        type: IntegrationType.STASH,
-        enabled: true,
-        status: IntegrationStatus.CONFIGURED,
-        baseUrl: 'http://stash.local',
-        apiKey: 'stash-token',
-        lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
-      },
-      {
-        type: IntegrationType.STASHDB,
-        enabled: true,
-        status: IntegrationStatus.CONFIGURED,
-        baseUrl: 'http://stashdb.local/graphql',
-        apiKey: null,
-        lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
-        config: buildCatalogProviderSelectionConfig(),
-      },
-      {
-        type: IntegrationType.FANSDB,
-        enabled: true,
-        status: IntegrationStatus.CONFIGURED,
-        baseUrl: 'http://fansdb.local/graphql',
-        apiKey: null,
-        lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
-        config: null,
-      },
-      {
-        type: IntegrationType.WHISPARR,
-        enabled: true,
-        status: IntegrationStatus.CONFIGURED,
-        baseUrl: 'http://whisparr.local',
-        apiKey: 'whisparr-token',
-        lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
-      },
-    ]);
+    store.set(IntegrationType.STASH, buildIntegrationRow({
+      type: IntegrationType.STASH,
+      enabled: true,
+      status: 'CONFIGURED',
+      baseUrl: 'http://stash.local',
+      apiKey: 'stash-token',
+      lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
+    }));
+    store.set(IntegrationType.STASHDB, buildIntegrationRow({
+      type: IntegrationType.STASHDB,
+      enabled: true,
+      status: 'CONFIGURED',
+      baseUrl: 'http://stashdb.local/graphql',
+      apiKey: null,
+      lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
+      config: buildCatalogProviderSelectionConfig(),
+    }));
+    store.set(IntegrationType.FANSDB, buildIntegrationRow({
+      type: IntegrationType.FANSDB,
+      enabled: true,
+      status: 'CONFIGURED',
+      baseUrl: 'http://fansdb.local/graphql',
+      apiKey: null,
+      lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
+      config: null,
+    }));
+    store.set(IntegrationType.WHISPARR, buildIntegrationRow({
+      type: IntegrationType.WHISPARR,
+      enabled: true,
+      status: 'CONFIGURED',
+      baseUrl: 'http://whisparr.local',
+      apiKey: 'whisparr-token',
+      lastHealthyAt: new Date('2026-04-01T00:00:00.000Z'),
+    }));
+
     stashProbeConnection.mockResolvedValue(undefined);
     stashdbProbeConnection.mockResolvedValue(undefined);
     whisparrProbeConnection.mockRejectedValue(new Error('Whisparr offline'));

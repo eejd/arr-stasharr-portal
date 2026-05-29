@@ -1,120 +1,37 @@
+import { DbService } from '../db/db.service';
+import { createMockDb, type Row } from '../__test-helpers__/drizzle-in-memory-db';
 import {
+  runtimeIntegrationHealth,
   RuntimeHealthServiceKey,
   RuntimeHealthStatus,
-} from '@prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
+} from '../db/schema';
 import { RuntimeHealthService } from './runtime-health.service';
 
+function createDbMock(initialRows: Row[] = []) {
+  const healthStore = new Map<string, Row>(
+    initialRows.map((row) => [String(row.service), row]),
+  );
+
+  const tableMap = new Map([
+    [
+      runtimeIntegrationHealth,
+      { store: healthStore, primaryKey: (r: Row) => String(r.service) },
+    ],
+  ]);
+
+  const db = createMockDb(tableMap);
+  return { dbService: { db } as unknown as DbService, healthStore };
+}
+
 describe('RuntimeHealthService', () => {
-  const records = new Map<
-    RuntimeHealthServiceKey,
-    {
-      service: RuntimeHealthServiceKey;
-      status: RuntimeHealthStatus;
-      consecutiveFailures: number;
-      lastHealthyAt: Date | null;
-      lastFailureAt: Date | null;
-      lastErrorMessage: string | null;
-      degradedAt: Date | null;
-      createdAt: Date;
-      updatedAt: Date;
-    }
-  >();
-
-  const prisma = {
-    runtimeIntegrationHealth: {
-      findUnique: jest.fn(async ({ where }: { where: { service: RuntimeHealthServiceKey } }) => {
-        return records.get(where.service) ?? null;
-      }),
-      findMany: jest.fn(async () => Array.from(records.values())),
-      upsert: jest.fn(
-        async ({
-          where,
-          create,
-          update,
-        }: {
-          where: { service: RuntimeHealthServiceKey };
-          create: Record<string, unknown>;
-          update: Record<string, unknown>;
-        }) => {
-          const existing = records.get(where.service);
-          const next = {
-            ...(existing ?? {
-              service: where.service,
-              createdAt: new Date('2026-04-02T00:00:00.000Z'),
-            }),
-            ...(existing ? update : create),
-            updatedAt: new Date('2026-04-02T00:00:00.000Z'),
-          } as {
-            service: RuntimeHealthServiceKey;
-            status: RuntimeHealthStatus;
-            consecutiveFailures: number;
-            lastHealthyAt: Date | null;
-            lastFailureAt: Date | null;
-            lastErrorMessage: string | null;
-            degradedAt: Date | null;
-            createdAt: Date;
-            updatedAt: Date;
-          };
-
-          records.set(where.service, next);
-          return next;
-        },
-      ),
-      update: jest.fn(
-        async ({
-          where,
-          data,
-        }: {
-          where: { service: RuntimeHealthServiceKey };
-          data: Record<string, unknown>;
-        }) => {
-          const existing = records.get(where.service);
-          if (!existing) {
-            throw new Error(`Missing runtime health record for ${where.service}`);
-          }
-
-          const next = {
-            ...existing,
-            ...data,
-            updatedAt: new Date('2026-04-02T00:00:00.000Z'),
-          };
-          records.set(where.service, next);
-          return next;
-        },
-      ),
-      deleteMany: jest.fn(
-        async ({
-          where,
-        }: {
-          where:
-            | { service: RuntimeHealthServiceKey }
-            | { service: { in: RuntimeHealthServiceKey[] } };
-        }) => {
-          const services =
-            typeof where.service === 'object' && where.service !== null
-              ? where.service.in
-              : [where.service];
-          let count = 0;
-
-          for (const service of services) {
-            if (records.delete(service)) {
-              count += 1;
-            }
-          }
-
-          return { count };
-        },
-      ),
-    },
-  } as unknown as PrismaService;
-
   let service: RuntimeHealthService;
+  let dbService: DbService;
 
   beforeEach(() => {
-    records.clear();
+    const mock = createDbMock();
+    dbService = mock.dbService;
     jest.clearAllMocks();
-    service = new RuntimeHealthService(prisma);
+    service = new RuntimeHealthService(dbService);
   });
 
   it('requires two consecutive failures before marking a service degraded', async () => {
@@ -158,15 +75,16 @@ describe('RuntimeHealthService', () => {
     await service.recordFailure(RuntimeHealthServiceKey.CATALOG, new Error('catalog down'));
     await service.recordFailure(RuntimeHealthServiceKey.CATALOG, new Error('catalog down'));
 
-    const upsertCountAfterDegrade =
-      (prisma.runtimeIntegrationHealth.upsert as jest.Mock).mock.calls.length;
+    // Spy on db.insert to count upsert calls after degraded
+    const insertSpy = jest.spyOn(dbService.db, 'insert');
+    const upsertCountAfterDegrade = insertSpy.mock.calls.length;
 
     jest.setSystemTime(new Date('2026-04-02T00:00:10.000Z'));
     await service.recordFailure(RuntimeHealthServiceKey.CATALOG, new Error('catalog down'));
 
-    expect(
-      (prisma.runtimeIntegrationHealth.upsert as jest.Mock).mock.calls.length,
-    ).toBe(upsertCountAfterDegrade);
+    // Should not have called insert again (throttled)
+    expect(insertSpy.mock.calls.length).toBe(upsertCountAfterDegrade);
+
     jest.useRealTimers();
   });
 

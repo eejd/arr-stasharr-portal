@@ -1,4 +1,4 @@
-import { RequestStatus } from '@prisma/client';
+import { RequestStatus } from '../db/schema';
 import { SceneStatusDto } from './dto/scene-status.dto';
 
 export interface WhisparrMovieLookup {

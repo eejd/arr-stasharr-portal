@@ -322,7 +322,7 @@ export const runtimeIntegrationHealth = pgTable('RuntimeIntegrationHealth', {
   updatedAt: timestamp('updatedAt', { withTimezone: true }).notNull(),
 });
 
-// ── Re-export enum value types for service use ───────────────────────────────
+// ── Enum value types ─────────────────────────────────────────────────────────
 
 export type RequestStatus = (typeof requestStatusEnum.enumValues)[number];
 export type SceneLifecycle = (typeof sceneLifecycleEnum.enumValues)[number];
@@ -334,11 +334,82 @@ export type HomeRailKind = (typeof homeRailKindEnum.enumValues)[number];
 export type HomeRailSource = (typeof homeRailSourceEnum.enumValues)[number];
 export type HomeRailContentType =
   (typeof homeRailContentTypeEnum.enumValues)[number];
-export type IntegrationType =
-  (typeof integrationTypeEnum.enumValues)[number];
+export type IntegrationType = (typeof integrationTypeEnum.enumValues)[number];
 export type IntegrationStatus =
   (typeof integrationStatusEnum.enumValues)[number];
 export type RuntimeHealthServiceKey =
   (typeof runtimeHealthServiceKeyEnum.enumValues)[number];
 export type RuntimeHealthStatus =
   (typeof runtimeHealthStatusEnum.enumValues)[number];
+
+// ── Enum value namespaces (replaces Prisma enum objects) ─────────────────────
+// TypeScript allows a type and a value with the same name — services use
+// IntegrationType.WHISPARR as a value and IntegrationType as a type unchanged.
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const RequestStatus = {
+  REQUESTED: 'REQUESTED', PROCESSING: 'PROCESSING', AVAILABLE: 'AVAILABLE', FAILED: 'FAILED',
+} as const satisfies Record<RequestStatus, RequestStatus>;
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const SceneLifecycle = {
+  NOT_REQUESTED: 'NOT_REQUESTED', REQUESTED: 'REQUESTED', DOWNLOADING: 'DOWNLOADING',
+  IMPORT_PENDING: 'IMPORT_PENDING', AVAILABLE: 'AVAILABLE', FAILED: 'FAILED',
+} as const satisfies Record<SceneLifecycle, SceneLifecycle>;
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const SyncJobStatus = {
+  IDLE: 'IDLE', RUNNING: 'RUNNING', SUCCEEDED: 'SUCCEEDED', FAILED: 'FAILED',
+} as const satisfies Record<SyncJobStatus, SyncJobStatus>;
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const MetadataHydrationState = {
+  PENDING: 'PENDING', HYDRATED: 'HYDRATED', FAILED_RETRYABLE: 'FAILED_RETRYABLE',
+} as const satisfies Record<MetadataHydrationState, MetadataHydrationState>;
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const HomeRailKey = {
+  FAVORITE_STUDIOS: 'FAVORITE_STUDIOS', FAVORITE_PERFORMERS: 'FAVORITE_PERFORMERS',
+  RECENTLY_ADDED_LIBRARY: 'RECENTLY_ADDED_LIBRARY',
+} as const satisfies Record<HomeRailKey, HomeRailKey>;
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const HomeRailKind = {
+  BUILTIN: 'BUILTIN', CUSTOM: 'CUSTOM',
+} as const satisfies Record<HomeRailKind, HomeRailKind>;
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const HomeRailSource = {
+  STASHDB: 'STASHDB', STASH: 'STASH', HYBRID: 'HYBRID',
+} as const satisfies Record<HomeRailSource, HomeRailSource>;
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const HomeRailContentType = {
+  SCENES: 'SCENES',
+} as const satisfies Record<HomeRailContentType, HomeRailContentType>;
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const IntegrationType = {
+  STASHDB: 'STASHDB', FANSDB: 'FANSDB', STASH: 'STASH', WHISPARR: 'WHISPARR',
+} as const satisfies Record<IntegrationType, IntegrationType>;
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const IntegrationStatus = {
+  NOT_CONFIGURED: 'NOT_CONFIGURED', CONFIGURED: 'CONFIGURED', ERROR: 'ERROR',
+} as const satisfies Record<IntegrationStatus, IntegrationStatus>;
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const RuntimeHealthServiceKey = {
+  CATALOG: 'CATALOG', STASH: 'STASH', WHISPARR: 'WHISPARR',
+} as const satisfies Record<RuntimeHealthServiceKey, RuntimeHealthServiceKey>;
+
+// eslint-disable-next-line @typescript-eslint/no-redeclare
+export const RuntimeHealthStatus = {
+  HEALTHY: 'HEALTHY', DEGRADED: 'DEGRADED',
+} as const satisfies Record<RuntimeHealthStatus, RuntimeHealthStatus>;
+
+// ── Row type aliases ──────────────────────────────────────────────────────────
+export type SceneIndex = typeof sceneIndex.$inferSelect;
+export type IntegrationConfig = typeof integrationConfig.$inferSelect;
+export type HomeRail = typeof homeRail.$inferSelect;
+export type SceneIndexSummaryRow = typeof sceneIndexSummary.$inferSelect;
