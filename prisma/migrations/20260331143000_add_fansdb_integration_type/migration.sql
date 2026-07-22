@@ -1,1 +1,0 @@
-ALTER TYPE "IntegrationType" ADD VALUE 'FANSDB';
