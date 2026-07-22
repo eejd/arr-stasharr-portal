@@ -263,7 +263,43 @@ function createDbMock(config: {
   const db = createMockDb(tableMap);
 
   return {
+<<<<<<< HEAD
     dbService: { db } as unknown as DbService,
+=======
+    prisma: {
+      sceneIndex,
+      librarySceneIndex,
+      sceneIndexSummary,
+      request,
+      syncState,
+      $transaction: jest.fn(
+        async (
+          operationsOrCallback: TransactionOperation[] | TransactionCallback,
+          _options?: TransactionOptions,
+        ) => {
+          if (typeof operationsOrCallback === 'function') {
+            return operationsOrCallback({
+              sceneIndex: {
+                upsert: async (args) => sceneIndex.upsert(args)(),
+              },
+              librarySceneIndex: {
+                upsert: async (args) => librarySceneIndex.upsert(args)(),
+              },
+              sceneIndexSummary: {
+                update: async (args) => sceneIndexSummary.update(args)(),
+              },
+            });
+          }
+
+          return Promise.all(
+            operationsOrCallback.map((operation) =>
+              typeof operation === 'function' ? operation() : operation,
+            ),
+          );
+        },
+      ),
+    } as unknown as PrismaService,
+>>>>>>> upstream/main
     sceneIndexStore,
     librarySceneIndexStore,
     sceneIndexSummaryStore,
@@ -533,6 +569,7 @@ describe('IndexingService', () => {
         computedLifecycle: 'IMPORT_PENDING',
       }),
     );
+    expectInteractiveTransactionsToUseIndexWriteOptions(prisma);
   });
 
   it('syncs the local-library projection and reconciles linked stash availability', async () => {
@@ -697,6 +734,7 @@ describe('IndexingService', () => {
         computedLifecycle: 'NOT_REQUESTED',
       }),
     );
+    expectInteractiveTransactionsToUseIndexWriteOptions(prisma);
   });
 
   it('does not treat an inactive-provider raw id as locally available during library projection', async () => {
@@ -1225,6 +1263,14 @@ describe('IndexingService', () => {
         lastSuccessAt: new Date(Date.now() - 5 * 60_000),
       },
     });
+<<<<<<< HEAD
+=======
+    const sceneIndex = (
+      prisma as unknown as {
+        sceneIndex: { count: jest.Mock };
+      }
+    ).sceneIndex;
+>>>>>>> upstream/main
     const service = new IndexingService(
       dbService,
       integrationsService,
