@@ -3,14 +3,35 @@ import {
   IntegrationStatus,
   IntegrationType,
   MetadataHydrationState,
-  Prisma,
   RequestStatus,
   SceneIndex,
   SceneLifecycle,
   SyncJobStatus,
-} from '@prisma/client';
+  librarySceneIndex,
+  request,
+  sceneIndex,
+  sceneIndexSummary,
+  syncState,
+} from '../db/schema';
+import {
+  SQL,
+  and,
+  asc,
+  count,
+  desc,
+  eq,
+  gt,
+  inArray,
+  isNotNull,
+  isNull,
+  lt,
+  lte,
+  notInArray,
+  or,
+  sql,
+} from 'drizzle-orm';
+import { DbService } from '../db/db.service';
 import { IntegrationsService } from '../integrations/integrations.service';
-import { PrismaService } from '../prisma/prisma.service';
 import { type CatalogProviderKey } from '../providers/catalog/catalog-provider.util';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import {
@@ -129,7 +150,7 @@ interface SceneIndexSummaryDelta {
   lastIndexWriteAt: Date | null;
 }
 
-type SceneIndexUpsertData = Prisma.SceneIndexUncheckedCreateInput & {
+type SceneIndexUpsertData = typeof sceneIndex.$inferInsert & {
   stashId: string;
   computedLifecycle: SceneLifecycle;
   lifecycleSortOrder: number;
@@ -174,7 +195,7 @@ export class IndexingService {
   private nextMetadataBackfillCheckAt: number | null = null;
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly dbService: DbService,
     private readonly integrationsService: IntegrationsService,
     private readonly catalogProviderService: CatalogProviderService,
     private readonly whisparrAdapter: WhisparrAdapter,
@@ -182,6 +203,8 @@ export class IndexingService {
     private readonly stashdbAdapter: StashdbAdapter,
     private readonly syncStateService: SyncStateService,
   ) {}
+
+  private get db() { return this.dbService.db; }
 
   async bootstrapIndex(reason = 'startup'): Promise<SyncRunSummary | null> {
     return this.syncStateService.runWithLease(
@@ -516,18 +539,19 @@ export class IndexingService {
   }
 
   async getSceneIndexSummary(): Promise<SceneIndexSummarySnapshot> {
-    let summary = await this.prisma.sceneIndexSummary.findUnique({
-      where: {
-        key: SCENE_INDEX_SUMMARY_KEY,
-      },
-    });
+    let [summary] = await this.db
+      .select()
+      .from(sceneIndexSummary)
+      .where(eq(sceneIndexSummary.key, SCENE_INDEX_SUMMARY_KEY))
+      .limit(1);
+
     if (!summary) {
       await this.rebuildSceneIndexSummary();
-      summary = await this.prisma.sceneIndexSummary.findUnique({
-        where: {
-          key: SCENE_INDEX_SUMMARY_KEY,
-        },
-      });
+      [summary] = await this.db
+        .select()
+        .from(sceneIndexSummary)
+        .where(eq(sceneIndexSummary.key, SCENE_INDEX_SUMMARY_KEY))
+        .limit(1);
     }
 
     return {
@@ -562,11 +586,7 @@ export class IndexingService {
 
   async getSyncStatus() {
     const [jobs, summary] = await Promise.all([
-      this.prisma.syncState.findMany({
-        orderBy: {
-          jobName: 'asc',
-        },
-      }),
+      this.syncStateService.listStates(),
       this.getSceneIndexSummary(),
     ]);
     const jobByName = new Map(jobs.map((job) => [job.jobName, job]));
@@ -648,13 +668,10 @@ export class IndexingService {
       return new Map();
     }
 
-    const rows = await this.prisma.sceneIndex.findMany({
-      where: {
-        stashId: {
-          in: normalizedIds,
-        },
-      },
-    });
+    const rows = await this.db
+      .select()
+      .from(sceneIndex)
+      .where(inArray(sceneIndex.stashId, normalizedIds));
 
     return new Map(rows.map((row) => [row.stashId, row]));
   }
@@ -695,17 +712,16 @@ export class IndexingService {
     const [hasWhisparr, hasStash, states] = await Promise.all([
       this.isIntegrationConfigured(IntegrationType.WHISPARR),
       this.isIntegrationConfigured(IntegrationType.STASH),
-      this.prisma.syncState.findMany({
-        where: {
-          jobName: {
-            in: [
-              INDEXING_JOB_NAMES.REQUEST_ROWS,
-              INDEXING_JOB_NAMES.WHISPARR_MOVIES,
-              INDEXING_JOB_NAMES.LIBRARY_PROJECTION,
-            ],
-          },
-        },
-      }),
+      this.db
+        .select()
+        .from(syncState)
+        .where(
+          inArray(syncState.jobName, [
+            INDEXING_JOB_NAMES.REQUEST_ROWS,
+            INDEXING_JOB_NAMES.WHISPARR_MOVIES,
+            INDEXING_JOB_NAMES.LIBRARY_PROJECTION,
+          ]),
+        ),
     ]);
 
     const stateByJobName = new Map(
@@ -911,25 +927,29 @@ export class IndexingService {
   }
 
   private async shouldBootstrap(): Promise<boolean> {
-    const [indexedCount, unsyncedCount, requestCount] = await Promise.all([
-      this.prisma.sceneIndex.count(),
-      this.prisma.sceneIndex.count({
-        where: {
-          lastSyncedAt: null,
-        },
-      }),
-      this.prisma.request.count(),
-    ]);
+    const [[{ indexedCount }], [{ unsyncedCount }], [{ requestCount }]] =
+      await Promise.all([
+        this.db.select({ indexedCount: count() }).from(sceneIndex),
+        this.db
+          .select({ unsyncedCount: count() })
+          .from(sceneIndex)
+          .where(isNull(sceneIndex.lastSyncedAt)),
+        this.db.select({ requestCount: count() }).from(request),
+      ]);
 
-    if (requestCount > indexedCount) {
+    const indexed = Number(indexedCount);
+    const unsynced = Number(unsyncedCount);
+    const requests = Number(requestCount);
+
+    if (requests > indexed) {
       return true;
     }
 
-    if (unsyncedCount > 0) {
+    if (unsynced > 0) {
       return true;
     }
 
-    if (indexedCount > 0) {
+    if (indexed > 0) {
       return false;
     }
 
@@ -938,7 +958,7 @@ export class IndexingService {
     );
     const hasStash = await this.isIntegrationConfigured(IntegrationType.STASH);
 
-    return requestCount > 0 || hasWhisparr || hasStash;
+    return requests > 0 || hasWhisparr || hasStash;
   }
 
   private async performWhisparrMovieSync(
@@ -973,22 +993,14 @@ export class IndexingService {
       });
     }
 
-    const staleRows = await this.prisma.sceneIndex.findMany({
-      where: snapshotMovieIds.size
-        ? {
-            whisparrMovieId: {
-              notIn: Array.from(snapshotMovieIds),
-            },
-          }
-        : {
-            whisparrMovieId: {
-              not: null,
-            },
-          },
-      select: {
-        stashId: true,
-      },
-    });
+    const staleRows = await this.db
+      .select({ stashId: sceneIndex.stashId })
+      .from(sceneIndex)
+      .where(
+        snapshotMovieIds.size
+          ? notInArray(sceneIndex.whisparrMovieId, Array.from(snapshotMovieIds))
+          : isNotNull(sceneIndex.whisparrMovieId),
+      );
 
     for (const row of staleRows) {
       patches.push({
@@ -1046,13 +1058,10 @@ export class IndexingService {
     const groupedByMovieId = this.groupQueueItemsByMovieId(queueItems);
     const movieIds = Array.from(groupedByMovieId.keys());
     const existingRows = movieIds.length
-      ? await this.prisma.sceneIndex.findMany({
-          where: {
-            whisparrMovieId: {
-              in: movieIds,
-            },
-          },
-        })
+      ? await this.db
+          .select()
+          .from(sceneIndex)
+          .where(inArray(sceneIndex.whisparrMovieId, movieIds))
       : [];
     const existingByMovieId = new Map<number, SceneIndex>();
 
@@ -1120,43 +1129,23 @@ export class IndexingService {
       });
     }
 
-    const clearedQueueRows = await this.prisma.sceneIndex.findMany({
-      where: movieIds.length
-        ? {
-            OR: [
-              {
-                whisparrQueueStatus: {
-                  not: null,
-                },
-              },
-              {
-                whisparrQueuePosition: {
-                  not: null,
-                },
-              },
-            ],
-            whisparrMovieId: {
-              notIn: movieIds,
-            },
-          }
-        : {
-            OR: [
-              {
-                whisparrQueueStatus: {
-                  not: null,
-                },
-              },
-              {
-                whisparrQueuePosition: {
-                  not: null,
-                },
-              },
-            ],
-          },
-      select: {
-        stashId: true,
-      },
-    });
+    const clearedQueueRows = await this.db
+      .select({ stashId: sceneIndex.stashId })
+      .from(sceneIndex)
+      .where(
+        movieIds.length
+          ? and(
+              or(
+                isNotNull(sceneIndex.whisparrQueueStatus),
+                isNotNull(sceneIndex.whisparrQueuePosition),
+              ),
+              notInArray(sceneIndex.whisparrMovieId, movieIds),
+            )
+          : or(
+              isNotNull(sceneIndex.whisparrQueueStatus),
+              isNotNull(sceneIndex.whisparrQueuePosition),
+            ),
+      );
 
     for (const row of clearedQueueRows) {
       patches.push({
@@ -1246,18 +1235,17 @@ export class IndexingService {
     }
 
     const [deletedRows, availabilityWrites] = await Promise.all([
-      this.prisma.librarySceneIndex.deleteMany({
-        where: {
-          lastSyncedAt: {
-            lt: syncStartedAt,
-          },
-        },
-      }),
+      this.db
+        .delete(librarySceneIndex)
+        .where(lt(librarySceneIndex.lastSyncedAt, syncStartedAt))
+        .returning(),
       this.applyLibraryAvailabilitySnapshot(
         availableActiveCatalogSceneIds,
         syncStartedAt,
       ),
     ]);
+
+    const deletedCount = deletedRows.length;
 
     this.logger.debug(
       `Library projection sync completed: ${this.safeJson({
@@ -1266,20 +1254,20 @@ export class IndexingService {
         localSceneCount,
         indexedAvailableIds: availableActiveCatalogSceneIds.size,
         projectionWrites,
-        deletedRows: deletedRows.count,
+        deletedRows: deletedCount,
         availabilityWrites,
       })}`,
     );
 
     return {
       processedCount: localSceneCount,
-      updatedCount: projectionWrites + deletedRows.count + availabilityWrites,
+      updatedCount: projectionWrites + deletedCount + availabilityWrites,
       diagnostics: {
         libraryPages: pages,
         localSceneCount,
         indexedAvailableIds: availableActiveCatalogSceneIds.size,
         projectionWrites,
-        deletedLibraryRows: deletedRows.count,
+        deletedLibraryRows: deletedCount,
         availabilityWrites,
       },
     };
@@ -1378,17 +1366,14 @@ export class IndexingService {
     reason: string,
     forceBootstrapPass: boolean,
   ): Promise<SyncRunSummary> {
-    const cursorState = await this.prisma.syncState.findUnique({
-      where: {
-        jobName: INDEXING_JOB_NAMES.METADATA_BACKFILL,
-      },
-      select: {
-        cursor: true,
-      },
-    });
+    const [cursorRow] = await this.db
+      .select({ cursor: syncState.cursor })
+      .from(syncState)
+      .where(eq(syncState.jobName, INDEXING_JOB_NAMES.METADATA_BACKFILL))
+      .limit(1);
 
     const targetRows = await this.getMetadataBackfillTargets(
-      cursorState?.cursor ?? null,
+      cursorRow?.cursor ?? null,
       forceBootstrapPass,
     );
     if (targetRows.length === 0) {
@@ -1399,7 +1384,7 @@ export class IndexingService {
         diagnostics: {
           metadataTargets: 0,
           forceBootstrapPass,
-          cursorPresent: cursorState?.cursor ? true : false,
+          cursorPresent: cursorRow?.cursor ? true : false,
         },
       };
     }
@@ -1416,7 +1401,7 @@ export class IndexingService {
       diagnostics: {
         metadataTargets: targetRows.length,
         forceBootstrapPass,
-        cursorPresent: cursorState?.cursor ? true : false,
+        cursorPresent: cursorRow?.cursor ? true : false,
       },
     };
   }
@@ -1515,20 +1500,16 @@ export class IndexingService {
     const normalizedIds =
       stashIds && stashIds.length > 0 ? this.normalizeStashIds(stashIds) : null;
     const isFullSync = normalizedIds === null;
-    const requestRows = await this.prisma.request.findMany({
-      where: normalizedIds
-        ? {
-            stashId: {
-              in: normalizedIds,
-            },
-          }
-        : undefined,
-      select: {
-        stashId: true,
-        status: true,
-        updatedAt: true,
-      },
-    });
+    const requestRows = await this.db
+      .select({
+        stashId: request.stashId,
+        status: request.status,
+        updatedAt: request.updatedAt,
+      })
+      .from(request)
+      .where(
+        normalizedIds ? inArray(request.stashId, normalizedIds) : undefined,
+      );
 
     const now = new Date();
     if (requestRows.length > 0) {
@@ -1570,13 +1551,15 @@ export class IndexingService {
 
       await this.ensureSceneIndexSummary();
 
-      const existingRows = await this.prisma.sceneIndex.findMany({
-        where: {
-          stashId: {
-            in: mergedPatches.map((patch) => patch.stashId),
-          },
-        },
-      });
+      const existingRows = await this.db
+        .select()
+        .from(sceneIndex)
+        .where(
+          inArray(
+            sceneIndex.stashId,
+            mergedPatches.map((patch) => patch.stashId),
+          ),
+        );
       const existingByStashId = new Map(
         existingRows.map((row) => [row.stashId, row]),
       );
@@ -1622,27 +1605,30 @@ export class IndexingService {
           nextRows,
           existingByStashId,
         );
+        const hasDelta = this.hasSummaryDelta(summaryDelta);
 
-        await this.prisma.$transaction(async (tx) => {
+        await this.db.transaction(async (tx) => {
+          const now = new Date();
           for (const data of nextRows) {
-            await tx.sceneIndex.upsert({
-              where: {
-                stashId: data.stashId,
-              },
-              create: data,
-              update: data,
-            });
+            await tx
+              .insert(sceneIndex)
+              .values({ ...data, updatedAt: now })
+              .onConflictDoUpdate({
+                target: sceneIndex.stashId,
+                set: { ...data, updatedAt: now },
+              });
           }
 
-          if (this.hasSummaryDelta(summaryDelta)) {
-            await tx.sceneIndexSummary.update({
-              where: {
-                key: SCENE_INDEX_SUMMARY_KEY,
-              },
-              data: this.buildSceneIndexSummaryDeltaUpdate(summaryDelta),
-            });
+          if (hasDelta) {
+            await tx
+              .update(sceneIndexSummary)
+              .set({
+                ...this.buildSceneIndexSummaryDeltaUpdate(summaryDelta),
+                updatedAt: now,
+              })
+              .where(eq(sceneIndexSummary.key, SCENE_INDEX_SUMMARY_KEY));
           }
-        }, this.indexWriteTransactionOptions());
+        });
 
         for (const row of nextRows) {
           existingByStashId.set(row.stashId, row as SceneIndex);
@@ -1673,6 +1659,7 @@ export class IndexingService {
     patch: SceneIndexPatch,
     queueItems?: ResolverQueueItem[],
   ): SceneIndexUpsertData {
+    const now = new Date();
     const merged: SceneIndexUpsertData = {
       stashId: patch.stashId,
       requestStatus: this.pickValue(
@@ -1757,6 +1744,7 @@ export class IndexingService {
       ),
       computedLifecycle: SceneLifecycle.NOT_REQUESTED,
       lifecycleSortOrder: 999,
+      updatedAt: now,
     };
 
     const computedLifecycle = this.computeLifecycle(merged, queueItems);
@@ -1932,34 +1920,16 @@ export class IndexingService {
     return delta;
   }
 
-  private buildSceneIndexSummaryDeltaUpdate(
-    delta: SceneIndexSummaryDelta,
-  ): Prisma.SceneIndexSummaryUpdateInput {
+  private buildSceneIndexSummaryDeltaUpdate(delta: SceneIndexSummaryDelta) {
     return {
-      indexedScenes: {
-        increment: delta.indexedScenes,
-      },
-      acquisitionTrackedScenes: {
-        increment: delta.acquisitionTrackedScenes,
-      },
-      requestedCount: {
-        increment: delta.requestedCount,
-      },
-      downloadingCount: {
-        increment: delta.downloadingCount,
-      },
-      importPendingCount: {
-        increment: delta.importPendingCount,
-      },
-      failedCount: {
-        increment: delta.failedCount,
-      },
-      metadataPendingCount: {
-        increment: delta.metadataPendingCount,
-      },
-      metadataRetryableCount: {
-        increment: delta.metadataRetryableCount,
-      },
+      indexedScenes: sql`${sceneIndexSummary.indexedScenes} + ${delta.indexedScenes}`,
+      acquisitionTrackedScenes: sql`${sceneIndexSummary.acquisitionTrackedScenes} + ${delta.acquisitionTrackedScenes}`,
+      requestedCount: sql`${sceneIndexSummary.requestedCount} + ${delta.requestedCount}`,
+      downloadingCount: sql`${sceneIndexSummary.downloadingCount} + ${delta.downloadingCount}`,
+      importPendingCount: sql`${sceneIndexSummary.importPendingCount} + ${delta.importPendingCount}`,
+      failedCount: sql`${sceneIndexSummary.failedCount} + ${delta.failedCount}`,
+      metadataPendingCount: sql`${sceneIndexSummary.metadataPendingCount} + ${delta.metadataPendingCount}`,
+      metadataRetryableCount: sql`${sceneIndexSummary.metadataRetryableCount} + ${delta.metadataRetryableCount}`,
       lastIndexWriteAt: delta.lastIndexWriteAt,
     };
   }
@@ -2007,16 +1977,13 @@ export class IndexingService {
   }
 
   private async ensureSceneIndexSummary(): Promise<void> {
-    const existingSummary = await this.prisma.sceneIndexSummary.findUnique({
-      where: {
-        key: SCENE_INDEX_SUMMARY_KEY,
-      },
-      select: {
-        key: true,
-      },
-    });
+    const [existing] = await this.db
+      .select({ key: sceneIndexSummary.key })
+      .from(sceneIndexSummary)
+      .where(eq(sceneIndexSummary.key, SCENE_INDEX_SUMMARY_KEY))
+      .limit(1);
 
-    if (existingSummary) {
+    if (existing) {
       return;
     }
 
@@ -2025,89 +1992,107 @@ export class IndexingService {
 
   private async rebuildSceneIndexSummary(): Promise<void> {
     const [
-      indexedScenes,
-      requestedCount,
-      downloadingCount,
-      importPendingCount,
-      failedCount,
-      metadataPendingCount,
-      metadataRetryableCount,
-      newestRow,
-    ] = await this.prisma.$transaction([
-      this.prisma.sceneIndex.count(),
-      this.prisma.sceneIndex.count({
-        where: {
-          computedLifecycle: SceneLifecycle.REQUESTED,
-        },
-      }),
-      this.prisma.sceneIndex.count({
-        where: {
-          computedLifecycle: SceneLifecycle.DOWNLOADING,
-        },
-      }),
-      this.prisma.sceneIndex.count({
-        where: {
-          computedLifecycle: SceneLifecycle.IMPORT_PENDING,
-        },
-      }),
-      this.prisma.sceneIndex.count({
-        where: {
-          computedLifecycle: SceneLifecycle.FAILED,
-        },
-      }),
-      this.prisma.sceneIndex.count({
-        where: {
-          metadataHydrationState: MetadataHydrationState.PENDING,
-        },
-      }),
-      this.prisma.sceneIndex.count({
-        where: {
-          metadataHydrationState: MetadataHydrationState.FAILED_RETRYABLE,
-        },
-      }),
-      this.prisma.sceneIndex.findFirst({
-        select: {
-          lastSyncedAt: true,
-          updatedAt: true,
-        },
-        orderBy: {
-          updatedAt: 'desc',
-        },
-      }),
+      [{ indexedScenes }],
+      [{ requestedCount }],
+      [{ downloadingCount }],
+      [{ importPendingCount }],
+      [{ failedCount }],
+      [{ metadataPendingCount }],
+      [{ metadataRetryableCount }],
+      newestRows,
+    ] = await Promise.all([
+      this.db.select({ indexedScenes: count() }).from(sceneIndex),
+      this.db
+        .select({ requestedCount: count() })
+        .from(sceneIndex)
+        .where(eq(sceneIndex.computedLifecycle, SceneLifecycle.REQUESTED)),
+      this.db
+        .select({ downloadingCount: count() })
+        .from(sceneIndex)
+        .where(eq(sceneIndex.computedLifecycle, SceneLifecycle.DOWNLOADING)),
+      this.db
+        .select({ importPendingCount: count() })
+        .from(sceneIndex)
+        .where(eq(sceneIndex.computedLifecycle, SceneLifecycle.IMPORT_PENDING)),
+      this.db
+        .select({ failedCount: count() })
+        .from(sceneIndex)
+        .where(eq(sceneIndex.computedLifecycle, SceneLifecycle.FAILED)),
+      this.db
+        .select({ metadataPendingCount: count() })
+        .from(sceneIndex)
+        .where(
+          eq(
+            sceneIndex.metadataHydrationState,
+            MetadataHydrationState.PENDING,
+          ),
+        ),
+      this.db
+        .select({ metadataRetryableCount: count() })
+        .from(sceneIndex)
+        .where(
+          eq(
+            sceneIndex.metadataHydrationState,
+            MetadataHydrationState.FAILED_RETRYABLE,
+          ),
+        ),
+      this.db
+        .select({
+          lastSyncedAt: sceneIndex.lastSyncedAt,
+          updatedAt: sceneIndex.updatedAt,
+        })
+        .from(sceneIndex)
+        .orderBy(desc(sceneIndex.updatedAt))
+        .limit(1),
     ]);
 
-    await this.prisma.sceneIndexSummary.upsert({
-      where: {
+    const newestRow = newestRows[0] ?? null;
+    const now = new Date();
+    const totalIndexed = Number(indexedScenes);
+    const totalRequested = Number(requestedCount);
+    const totalDownloading = Number(downloadingCount);
+    const totalImportPending = Number(importPendingCount);
+    const totalFailed = Number(failedCount);
+    const totalMetadataPending = Number(metadataPendingCount);
+    const totalMetadataRetryable = Number(metadataRetryableCount);
+
+    await this.db
+      .insert(sceneIndexSummary)
+      .values({
         key: SCENE_INDEX_SUMMARY_KEY,
-      },
-      create: {
-        key: SCENE_INDEX_SUMMARY_KEY,
-        indexedScenes,
+        indexedScenes: totalIndexed,
         acquisitionTrackedScenes:
-          requestedCount + downloadingCount + importPendingCount + failedCount,
-        requestedCount,
-        downloadingCount,
-        importPendingCount,
-        failedCount,
-        metadataPendingCount,
-        metadataRetryableCount,
+          totalRequested + totalDownloading + totalImportPending + totalFailed,
+        requestedCount: totalRequested,
+        downloadingCount: totalDownloading,
+        importPendingCount: totalImportPending,
+        failedCount: totalFailed,
+        metadataPendingCount: totalMetadataPending,
+        metadataRetryableCount: totalMetadataRetryable,
         lastIndexWriteAt:
           newestRow?.lastSyncedAt ?? newestRow?.updatedAt ?? null,
-      },
-      update: {
-        indexedScenes,
-        acquisitionTrackedScenes:
-          requestedCount + downloadingCount + importPendingCount + failedCount,
-        requestedCount,
-        downloadingCount,
-        importPendingCount,
-        failedCount,
-        metadataPendingCount,
-        metadataRetryableCount,
-        lastIndexWriteAt:
-          newestRow?.lastSyncedAt ?? newestRow?.updatedAt ?? null,
-      },
-    });
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: sceneIndexSummary.key,
+        set: {
+          indexedScenes: totalIndexed,
+          acquisitionTrackedScenes:
+            totalRequested +
+            totalDownloading +
+            totalImportPending +
+            totalFailed,
+          requestedCount: totalRequested,
+          downloadingCount: totalDownloading,
+          importPendingCount: totalImportPending,
+          failedCount: totalFailed,
+          metadataPendingCount: totalMetadataPending,
+          metadataRetryableCount: totalMetadataRetryable,
+          lastIndexWriteAt:
+            newestRow?.lastSyncedAt ?? newestRow?.updatedAt ?? null,
+          updatedAt: now,
+        },
+      });
   }
 
   private async lookupWhisparrMoviesById(
@@ -2243,13 +2228,12 @@ export class IndexingService {
       return 0;
     }
 
-    await this.prisma.$transaction(async (tx) => {
+    await this.db.transaction(async (tx) => {
       for (const item of items) {
-        await tx.librarySceneIndex.upsert({
-          where: {
-            stashSceneId: item.id,
-          },
-          create: {
+        const now = new Date();
+        await tx
+          .insert(librarySceneIndex)
+          .values({
             stashSceneId: item.id,
             linkedStashId: item.activeCatalogSceneId,
             linkedCatalogRefs: item.linkedCatalogRefs,
@@ -2272,33 +2256,37 @@ export class IndexingService {
             favoriteStudio: item.favoriteStudio,
             hasFavoriteTag: item.hasFavoriteTag,
             lastSyncedAt: syncedAt,
-          },
-          update: {
-            linkedStashId: item.activeCatalogSceneId,
-            linkedCatalogRefs: item.linkedCatalogRefs,
-            title: item.title,
-            description: item.description,
-            imageUrl: item.imageUrl,
-            studioId: item.studioId,
-            studioName: item.studio,
-            studioImageUrl: item.studioImageUrl,
-            performerIds: item.performerIds,
-            performerNames: item.performerNames,
-            tagIds: item.tagIds,
-            tagNames: item.tagNames,
-            releaseDate: item.releaseDate,
-            duration: item.duration,
-            viewUrl: item.viewUrl,
-            localCreatedAt: item.createdAt,
-            localUpdatedAt: item.updatedAt,
-            hasFavoritePerformer: item.hasFavoritePerformer,
-            favoriteStudio: item.favoriteStudio,
-            hasFavoriteTag: item.hasFavoriteTag,
-            lastSyncedAt: syncedAt,
-          },
-        });
+            updatedAt: now,
+          })
+          .onConflictDoUpdate({
+            target: librarySceneIndex.stashSceneId,
+            set: {
+              linkedStashId: item.activeCatalogSceneId,
+              linkedCatalogRefs: item.linkedCatalogRefs,
+              title: item.title,
+              description: item.description,
+              imageUrl: item.imageUrl,
+              studioId: item.studioId,
+              studioName: item.studio,
+              studioImageUrl: item.studioImageUrl,
+              performerIds: item.performerIds,
+              performerNames: item.performerNames,
+              tagIds: item.tagIds,
+              tagNames: item.tagNames,
+              releaseDate: item.releaseDate,
+              duration: item.duration,
+              viewUrl: item.viewUrl,
+              localCreatedAt: item.createdAt,
+              localUpdatedAt: item.updatedAt,
+              hasFavoritePerformer: item.hasFavoritePerformer,
+              favoriteStudio: item.favoriteStudio,
+              hasFavoriteTag: item.hasFavoriteTag,
+              lastSyncedAt: syncedAt,
+              updatedAt: now,
+            },
+          });
       }
-    }, this.indexWriteTransactionOptions());
+    });
 
     return items.length;
   }
@@ -2318,14 +2306,10 @@ export class IndexingService {
       });
     }
 
-    const previouslyAvailableRows = await this.prisma.sceneIndex.findMany({
-      where: {
-        stashAvailable: true,
-      },
-      select: {
-        stashId: true,
-      },
-    });
+    const previouslyAvailableRows = await this.db
+      .select({ stashId: sceneIndex.stashId })
+      .from(sceneIndex)
+      .where(eq(sceneIndex.stashAvailable, true));
 
     for (const row of previouslyAvailableRows) {
       if (availableStashIds.has(row.stashId)) {
@@ -2368,42 +2352,23 @@ export class IndexingService {
   ): Promise<Array<{ stashId: string }>> {
     const where = this.buildMetadataBackfillWhere(forceBootstrapPass);
 
-    const directQuery = await this.prisma.sceneIndex.findMany({
-      where: cursor
-        ? {
-            AND: [
-              where,
-              {
-                stashId: {
-                  gt: cursor,
-                },
-              },
-            ],
-          }
-        : where,
-      select: {
-        stashId: true,
-      },
-      orderBy: {
-        stashId: 'asc',
-      },
-      take: IndexingService.METADATA_BATCH_SIZE,
-    });
+    const directQuery = await this.db
+      .select({ stashId: sceneIndex.stashId })
+      .from(sceneIndex)
+      .where(cursor ? and(where, gt(sceneIndex.stashId, cursor)) : where)
+      .orderBy(asc(sceneIndex.stashId))
+      .limit(IndexingService.METADATA_BATCH_SIZE);
 
     if (directQuery.length > 0 || !cursor) {
       return directQuery;
     }
 
-    return this.prisma.sceneIndex.findMany({
-      where,
-      select: {
-        stashId: true,
-      },
-      orderBy: {
-        stashId: 'asc',
-      },
-      take: IndexingService.METADATA_BATCH_SIZE,
-    });
+    return this.db
+      .select({ stashId: sceneIndex.stashId })
+      .from(sceneIndex)
+      .where(where)
+      .orderBy(asc(sceneIndex.stashId))
+      .limit(IndexingService.METADATA_BATCH_SIZE);
   }
 
   private async shouldRunScheduledMetadataBackfill(): Promise<boolean> {
@@ -2416,41 +2381,41 @@ export class IndexingService {
     }
 
     const [
-      pendingMetadataCount,
-      retryableMetadataCount,
-      staleMetadataCount,
-      syncState,
+      [{ pendingMetadataCount }],
+      [{ retryableMetadataCount }],
+      [{ staleMetadataCount }],
+      syncStateRows,
     ] = await Promise.all([
-      this.prisma.sceneIndex.count({
-        where: {
-          metadataHydrationState: MetadataHydrationState.PENDING,
-        },
-      }),
-      this.prisma.sceneIndex.count({
-        where: this.buildMissingMetadataBacklogWhere(),
-      }),
-      this.prisma.sceneIndex.count({
-        where: this.buildStaleHydratedMetadataWhere(),
-      }),
-      this.prisma.syncState.findUnique({
-        where: {
-          jobName: INDEXING_JOB_NAMES.METADATA_BACKFILL,
-        },
-        select: {
-          lastSuccessAt: true,
-        },
-      }),
+      this.db
+        .select({ pendingMetadataCount: count() })
+        .from(sceneIndex)
+        .where(
+          eq(sceneIndex.metadataHydrationState, MetadataHydrationState.PENDING),
+        ),
+      this.db
+        .select({ retryableMetadataCount: count() })
+        .from(sceneIndex)
+        .where(this.buildMissingMetadataBacklogWhere()),
+      this.db
+        .select({ staleMetadataCount: count() })
+        .from(sceneIndex)
+        .where(this.buildStaleHydratedMetadataWhere()),
+      this.db
+        .select({ lastSuccessAt: syncState.lastSuccessAt })
+        .from(syncState)
+        .where(eq(syncState.jobName, INDEXING_JOB_NAMES.METADATA_BACKFILL))
+        .limit(1),
     ]);
 
     const targetIntervalMs =
-      pendingMetadataCount > 0
+      Number(pendingMetadataCount) > 0
         ? IndexingService.METADATA_ACCELERATED_INTERVAL_MS
-        : retryableMetadataCount > 0
+        : Number(retryableMetadataCount) > 0
           ? IndexingService.METADATA_RETRY_BACKOFF_MS
-          : staleMetadataCount > 0
+          : Number(staleMetadataCount) > 0
             ? IndexingService.METADATA_STEADY_INTERVAL_MS
             : IndexingService.METADATA_STEADY_INTERVAL_MS;
-    const lastSuccessAt = syncState?.lastSuccessAt ?? null;
+    const lastSuccessAt = syncStateRows[0]?.lastSuccessAt ?? null;
 
     if (!lastSuccessAt) {
       this.nextMetadataBackfillCheckAt = null;
@@ -2481,60 +2446,51 @@ export class IndexingService {
     }
   }
 
-  private buildMissingMetadataBacklogWhere(): Prisma.SceneIndexWhereInput {
-    return {
-      metadataHydrationState: MetadataHydrationState.FAILED_RETRYABLE,
-    };
+  private buildMissingMetadataBacklogWhere(): SQL<unknown> {
+    return eq(
+      sceneIndex.metadataHydrationState,
+      MetadataHydrationState.FAILED_RETRYABLE,
+    );
   }
 
   private buildMetadataBackfillWhere(
     forceBootstrapPass: boolean,
-  ): Prisma.SceneIndexWhereInput {
+  ): SQL<unknown> {
     if (forceBootstrapPass) {
-      return {
-        metadataHydrationState: {
-          in: [
-            MetadataHydrationState.PENDING,
-            MetadataHydrationState.FAILED_RETRYABLE,
-          ],
-        },
-      };
+      return inArray(sceneIndex.metadataHydrationState, [
+        MetadataHydrationState.PENDING,
+        MetadataHydrationState.FAILED_RETRYABLE,
+      ]);
     }
 
-    return {
-      OR: [
-        {
-          metadataHydrationState: MetadataHydrationState.PENDING,
-        },
-        this.buildRetryableMetadataWhere(),
-        this.buildStaleHydratedMetadataWhere(),
-      ],
-    };
+    return or(
+      eq(sceneIndex.metadataHydrationState, MetadataHydrationState.PENDING),
+      this.buildRetryableMetadataWhere(),
+      this.buildStaleHydratedMetadataWhere(),
+    )!;
   }
 
-  private buildRetryableMetadataWhere(): Prisma.SceneIndexWhereInput {
-    return {
-      metadataHydrationState: MetadataHydrationState.FAILED_RETRYABLE,
-      OR: [
-        {
-          metadataRetryAfterAt: null,
-        },
-        {
-          metadataRetryAfterAt: {
-            lte: new Date(),
-          },
-        },
-      ],
-    };
+  private buildRetryableMetadataWhere(): SQL<unknown> {
+    return and(
+      eq(
+        sceneIndex.metadataHydrationState,
+        MetadataHydrationState.FAILED_RETRYABLE,
+      ),
+      or(
+        isNull(sceneIndex.metadataRetryAfterAt),
+        lte(sceneIndex.metadataRetryAfterAt, new Date()),
+      ),
+    )!;
   }
 
-  private buildStaleHydratedMetadataWhere(): Prisma.SceneIndexWhereInput {
-    return {
-      metadataHydrationState: MetadataHydrationState.HYDRATED,
-      metadataLastSyncedAt: {
-        lte: new Date(Date.now() - IndexingService.METADATA_REFRESH_MAX_AGE_MS),
-      },
-    };
+  private buildStaleHydratedMetadataWhere(): SQL<unknown> {
+    return and(
+      eq(sceneIndex.metadataHydrationState, MetadataHydrationState.HYDRATED),
+      lte(
+        sceneIndex.metadataLastSyncedAt,
+        new Date(Date.now() - IndexingService.METADATA_REFRESH_MAX_AGE_MS),
+      ),
+    )!;
   }
 
   private buildMetadataPatchFromScene(

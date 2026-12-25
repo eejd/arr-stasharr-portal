@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
+import { sql } from 'drizzle-orm';
+import { DbService } from '../db/db.service';
 import {
   LibraryScenesFeedDto,
   LibrarySceneFeedItemDto,
@@ -17,9 +17,11 @@ import { LibrarySceneQueryService } from './library-scene-query.service';
 @Injectable()
 export class LibraryService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly dbService: DbService,
     private readonly librarySceneQueryService: LibrarySceneQueryService,
   ) {}
+
+  private get db() { return this.dbService.db; }
 
   async getScenesFeed(
     page = LibrarySceneQueryService.DEFAULT_PAGE,
@@ -78,7 +80,7 @@ export class LibraryService {
       return [];
     }
 
-    return this.prisma.$queryRaw<LibraryTagOptionDto[]>(Prisma.sql`
+    const result = await this.db.execute<{ id: string; name: string }>(sql`
       SELECT DISTINCT tag.tag_id AS id, tag.tag_name AS name
       FROM "LibrarySceneIndex"
       CROSS JOIN LATERAL unnest("tagIds", "tagNames") AS tag(tag_id, tag_name)
@@ -87,6 +89,7 @@ export class LibraryService {
       ORDER BY name ASC
       LIMIT 25
     `);
+    return result.rows as LibraryTagOptionDto[];
   }
 
   async searchStudios(query?: string): Promise<LibraryStudioOptionDto[]> {
@@ -95,7 +98,7 @@ export class LibraryService {
       return [];
     }
 
-    return this.prisma.$queryRaw<LibraryStudioOptionDto[]>(Prisma.sql`
+    const result = await this.db.execute<{ id: string; name: string }>(sql`
       SELECT DISTINCT "studioId" AS id, "studioName" AS name
       FROM "LibrarySceneIndex"
       WHERE "studioId" IS NOT NULL
@@ -104,5 +107,6 @@ export class LibraryService {
       ORDER BY name ASC
       LIMIT 25
     `);
+    return result.rows as LibraryStudioOptionDto[];
   }
 }

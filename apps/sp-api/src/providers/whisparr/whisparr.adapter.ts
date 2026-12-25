@@ -1,5 +1,5 @@
 import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
-import { RuntimeHealthServiceKey } from '@prisma/client';
+import { RuntimeHealthServiceKey } from '../../db/schema';
 import { RuntimeHealthService } from '../../runtime-health/runtime-health.service';
 import { fetchWithTimeout } from '../fetch-with-timeout';
 

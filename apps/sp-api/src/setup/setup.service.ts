@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { IntegrationStatus, IntegrationType } from '@prisma/client';
+import { IntegrationStatus, IntegrationType } from '../db/schema';
 import { IntegrationsService } from '../integrations/integrations.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import { type CatalogProviderIntegrationType } from '../providers/catalog/catalog-provider.util';

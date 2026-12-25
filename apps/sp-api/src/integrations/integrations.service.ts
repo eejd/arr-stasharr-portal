@@ -3,12 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import {
-  IntegrationConfig,
-  IntegrationStatus,
-  IntegrationType,
-  Prisma,
-} from '@prisma/client';
+import { asc, eq, inArray } from 'drizzle-orm';
 import {
   StashAdapter,
   StashAdapterBaseConfig,
@@ -30,7 +25,13 @@ import {
   instanceCatalogProviderTypeFromIntegrations,
   isCatalogProviderIntegrationType,
 } from '../providers/catalog/catalog-provider.util';
-import { PrismaService } from '../prisma/prisma.service';
+import { DbService } from '../db/db.service';
+import {
+  type IntegrationConfig,
+  type IntegrationStatus,
+  IntegrationType,
+  integrationConfig,
+} from '../db/schema';
 import { RuntimeHealthService } from '../runtime-health/runtime-health.service';
 import { RuntimeHealthResponse } from '../runtime-health/runtime-health.types';
 import { runtimeHealthServiceForIntegration } from './integration-runtime-health.util';
@@ -57,26 +58,24 @@ type TestedIntegrationConfig = IntegrationConfig & {
 @Injectable()
 export class IntegrationsService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly dbService: DbService,
     private readonly stashAdapter: StashAdapter,
     private readonly stashdbAdapter: StashdbAdapter,
     private readonly whisparrAdapter: WhisparrAdapter,
     private readonly runtimeHealthService: RuntimeHealthService,
   ) {}
 
+  private get db() { return this.dbService.db; }
+
   findAll(): Promise<IntegrationConfig[]> {
-    return this.prisma.integrationConfig.findMany({
-      orderBy: { type: 'asc' },
-    });
+    return this.db.select().from(integrationConfig).orderBy(asc(integrationConfig.type));
   }
 
   async upsert(
     type: IntegrationType,
     dto: UpdateIntegrationDto,
   ): Promise<IntegrationConfig> {
-    const existing = await this.prisma.integrationConfig.findUnique({
-      where: { type },
-    });
+    const existing = await this.findOneOrNull(type);
     const isCatalogProvider = isCatalogProviderIntegrationType(type);
     const persistedValues = this.resolvePersistedValues(type, dto, existing);
     const configured = this.hasSavedConfig(type, persistedValues);
@@ -98,48 +97,43 @@ export class IntegrationsService {
     const selectionConfig =
       isCatalogProvider && configured
         ? this.catalogProviderSelectionConfig()
-        : undefined;
-    const updateData = {
+        : null;
+    const upsertValues = {
+      type,
       ...persistedValues,
       ...healthState,
       ...(selectionConfig ? { config: selectionConfig } : {}),
-    } satisfies Prisma.IntegrationConfigUpdateInput;
-    const createData = {
-      type,
+    };
+    const upsertSet = {
       ...persistedValues,
-      status: IntegrationStatus.NOT_CONFIGURED,
-      lastHealthyAt: null,
-      lastErrorAt: null,
-      lastErrorMessage: null,
+      ...healthState,
       ...(selectionConfig ? { config: selectionConfig } : {}),
-    } satisfies Prisma.IntegrationConfigCreateInput;
-    const upsertArgs = {
-      where: { type },
-      update: updateData,
-      create: createData,
-    } satisfies Prisma.IntegrationConfigUpsertArgs;
+      updatedAt: new Date(),
+    };
+
+    let integration: IntegrationConfig;
 
     if (isCatalogProvider && configured) {
-      const [, integration] = await this.prisma.$transaction([
-        this.prisma.integrationConfig.updateMany({
-          where: {
-            type: {
-              in: this.otherCatalogProviderTypes(type),
-            },
-          },
-          data: this.resetPayload(),
-        }),
-        this.prisma.integrationConfig.upsert(upsertArgs),
-      ]);
-
-      if (runtimeHealthInvalidated) {
-        await this.clearRuntimeHealth(type);
-      }
-
-      return integration;
+      integration = await this.db.transaction(async (tx) => {
+        await tx
+          .update(integrationConfig)
+          .set({ ...this.resetPayload(), updatedAt: new Date() })
+          .where(inArray(integrationConfig.type, this.otherCatalogProviderTypes(type)));
+        const [row] = await tx
+          .insert(integrationConfig)
+          .values({ id: crypto.randomUUID(), ...upsertValues, status: upsertValues.status ?? 'NOT_CONFIGURED', lastHealthyAt: null, lastErrorAt: null, lastErrorMessage: null, createdAt: new Date(), updatedAt: new Date() })
+          .onConflictDoUpdate({ target: integrationConfig.type, set: upsertSet })
+          .returning();
+        return row;
+      });
+    } else {
+      const [row] = await this.db
+        .insert(integrationConfig)
+        .values({ id: crypto.randomUUID(), ...upsertValues, status: upsertValues.status ?? 'NOT_CONFIGURED', lastHealthyAt: null, lastErrorAt: null, lastErrorMessage: null, createdAt: new Date(), updatedAt: new Date() })
+        .onConflictDoUpdate({ target: integrationConfig.type, set: upsertSet })
+        .returning();
+      integration = row;
     }
-
-    const integration = await this.prisma.integrationConfig.upsert(upsertArgs);
 
     if (runtimeHealthInvalidated) {
       await this.clearRuntimeHealth(type);
@@ -149,9 +143,7 @@ export class IntegrationsService {
   }
 
   async findOne(type: IntegrationType): Promise<IntegrationConfig> {
-    const integration = await this.prisma.integrationConfig.findUnique({
-      where: { type },
-    });
+    const integration = await this.findOneOrNull(type);
 
     if (!integration) {
       throw new NotFoundException(`Integration ${type} not found`);
@@ -168,13 +160,11 @@ export class IntegrationsService {
       await this.assertCatalogProviderMutationAllowed(type);
     }
 
-    const existing = await this.prisma.integrationConfig.findUnique({
-      where: { type },
-    });
+    const existing = await this.findOneOrNull(type);
     const persistedValues = this.resolvePersistedValues(type, dto, existing);
     const selectionConfig = isCatalogProviderIntegrationType(type)
       ? this.catalogProviderSelectionConfig()
-      : undefined;
+      : null;
     const configChanged = this.connectionDetailsChanged(existing, persistedValues);
     const runtimeService = runtimeHealthServiceForIntegration(type);
 
@@ -199,7 +189,7 @@ export class IntegrationsService {
         type,
         {
           ...persistedValues,
-          status: IntegrationStatus.CONFIGURED,
+          status: 'CONFIGURED',
           lastHealthyAt: now,
           lastErrorAt: null,
           lastErrorMessage: null,
@@ -214,7 +204,7 @@ export class IntegrationsService {
         type,
         {
           ...persistedValues,
-          status: IntegrationStatus.ERROR,
+          status: 'ERROR',
           lastHealthyAt:
             configChanged || !existing?.lastHealthyAt
               ? null
@@ -235,18 +225,19 @@ export class IntegrationsService {
 
   async reset(type: IntegrationType): Promise<IntegrationConfig> {
     if (isCatalogProviderIntegrationType(type)) {
-      const resetRecords = await this.prisma.$transaction(
-        CATALOG_PROVIDER_KEYS.map((providerType) =>
-          this.prisma.integrationConfig.upsert({
-            where: { type: providerType },
-            update: this.resetPayload(),
-            create: {
-              type: providerType,
-              ...this.resetPayload(),
-            },
-          }),
-        ),
-      );
+      const resetRecords = await this.db.transaction(async (tx) => {
+        const results: IntegrationConfig[] = [];
+        for (const providerType of CATALOG_PROVIDER_KEYS) {
+          const payload = this.resetPayload();
+          const [row] = await tx
+            .insert(integrationConfig)
+            .values({ id: crypto.randomUUID(), type: providerType, ...payload, createdAt: new Date(), updatedAt: new Date() })
+            .onConflictDoUpdate({ target: integrationConfig.type, set: { ...payload, updatedAt: new Date() } })
+            .returning();
+          results.push(row);
+        }
+        return results;
+      });
 
       const resetIntegration = resetRecords.find(
         (integration) => integration.type === type,
@@ -257,14 +248,12 @@ export class IntegrationsService {
       }
     }
 
-    const integration = await this.prisma.integrationConfig.upsert({
-      where: { type },
-      update: this.resetPayload(),
-      create: {
-        type,
-        ...this.resetPayload(),
-      },
-    });
+    const payload = this.resetPayload();
+    const [integration] = await this.db
+      .insert(integrationConfig)
+      .values({ id: crypto.randomUUID(), type, ...payload, createdAt: new Date(), updatedAt: new Date() })
+      .onConflictDoUpdate({ target: integrationConfig.type, set: { ...payload, updatedAt: new Date() } })
+      .returning();
 
     await this.clearRuntimeHealth(type);
 
@@ -272,20 +261,21 @@ export class IntegrationsService {
   }
 
   async resetAll(): Promise<IntegrationConfig[]> {
-    const types = Object.values(IntegrationType);
+    const types = Object.values(IntegrationType) as IntegrationType[];
 
-    const resetRecords = await this.prisma.$transaction(
-      types.map((type) =>
-        this.prisma.integrationConfig.upsert({
-          where: { type },
-          update: this.resetPayload(),
-          create: {
-            type,
-            ...this.resetPayload(),
-          },
-        }),
-      ),
-    );
+    const resetRecords = await this.db.transaction(async (tx) => {
+      const results: IntegrationConfig[] = [];
+      for (const type of types) {
+        const payload = this.resetPayload();
+        const [row] = await tx
+          .insert(integrationConfig)
+          .values({ id: crypto.randomUUID(), type, ...payload, createdAt: new Date(), updatedAt: new Date() })
+          .onConflictDoUpdate({ target: integrationConfig.type, set: { ...payload, updatedAt: new Date() } })
+          .returning();
+        results.push(row);
+      }
+      return results;
+    });
 
     await this.runtimeHealthService.clearAllServices();
 
@@ -315,14 +305,14 @@ export class IntegrationsService {
   private resetPayload() {
     return {
       enabled: true,
-      name: null,
-      baseUrl: null,
-      apiKey: null,
-      config: Prisma.JsonNull,
-      status: IntegrationStatus.NOT_CONFIGURED,
-      lastHealthyAt: null,
-      lastErrorAt: null,
-      lastErrorMessage: null,
+      name: null as string | null,
+      baseUrl: null as string | null,
+      apiKey: null as string | null,
+      config: null as unknown,
+      status: 'NOT_CONFIGURED' as const,
+      lastHealthyAt: null as Date | null,
+      lastErrorAt: null as Date | null,
+      lastErrorMessage: null as string | null,
     };
   }
 
@@ -417,7 +407,7 @@ export class IntegrationsService {
   ): PersistedIntegrationState {
     if (!configured || !existing || this.connectionDetailsChanged(existing, values)) {
       return {
-        status: IntegrationStatus.NOT_CONFIGURED,
+        status: 'NOT_CONFIGURED',
         lastHealthyAt: null,
         lastErrorAt: null,
         lastErrorMessage: null,
@@ -435,40 +425,40 @@ export class IntegrationsService {
   private async persistIntegration(
     type: IntegrationType,
     state: PersistedIntegrationValues & PersistedIntegrationState,
-    selectionConfig?: Prisma.InputJsonValue,
+    selectionConfig: unknown,
   ): Promise<IntegrationConfig> {
-    const updateData = {
-      ...state,
-      ...(selectionConfig ? { config: selectionConfig } : {}),
-    } satisfies Prisma.IntegrationConfigUpdateInput;
-    const createData = {
+    const upsertValues = {
       type,
       ...state,
       ...(selectionConfig ? { config: selectionConfig } : {}),
-    } satisfies Prisma.IntegrationConfigCreateInput;
-    const upsertArgs = {
-      where: { type },
-      update: updateData,
-      create: createData,
-    } satisfies Prisma.IntegrationConfigUpsertArgs;
+    };
+    const upsertSet = {
+      ...state,
+      ...(selectionConfig ? { config: selectionConfig } : {}),
+      updatedAt: new Date(),
+    };
 
     if (isCatalogProviderIntegrationType(type) && this.hasSavedConfig(type, state)) {
-      const [, integration] = await this.prisma.$transaction([
-        this.prisma.integrationConfig.updateMany({
-          where: {
-            type: {
-              in: this.otherCatalogProviderTypes(type),
-            },
-          },
-          data: this.resetPayload(),
-        }),
-        this.prisma.integrationConfig.upsert(upsertArgs),
-      ]);
-
-      return integration as IntegrationConfig;
+      return this.db.transaction(async (tx) => {
+        await tx
+          .update(integrationConfig)
+          .set({ ...this.resetPayload(), updatedAt: new Date() })
+          .where(inArray(integrationConfig.type, this.otherCatalogProviderTypes(type)));
+        const [row] = await tx
+          .insert(integrationConfig)
+          .values({ id: crypto.randomUUID(), ...upsertValues, createdAt: new Date(), updatedAt: new Date() })
+          .onConflictDoUpdate({ target: integrationConfig.type, set: upsertSet })
+          .returning();
+        return row;
+      });
     }
 
-    return this.prisma.integrationConfig.upsert(upsertArgs);
+    const [row] = await this.db
+      .insert(integrationConfig)
+      .values({ id: crypto.randomUUID(), ...upsertValues, createdAt: new Date(), updatedAt: new Date() })
+      .onConflictDoUpdate({ target: integrationConfig.type, set: upsertSet })
+      .returning();
+    return row;
   }
 
   private hasSavedConfig(
@@ -512,7 +502,7 @@ export class IntegrationsService {
   ): boolean {
     if (
       !integration.enabled ||
-      integration.status !== IntegrationStatus.CONFIGURED ||
+      integration.status !== 'CONFIGURED' ||
       !integration.baseUrl?.trim()
     ) {
       return false;
@@ -560,21 +550,27 @@ export class IntegrationsService {
     return this.normalizeInput(nextValue) ?? existingValue ?? null;
   }
 
+  private async findOneOrNull(type: IntegrationType): Promise<IntegrationConfig | null> {
+    const [row] = await this.db
+      .select()
+      .from(integrationConfig)
+      .where(eq(integrationConfig.type, type))
+      .limit(1);
+    return row ?? null;
+  }
+
   private async getInstanceCatalogProviderType(): Promise<CatalogProviderIntegrationType | null> {
-    const catalogIntegrations = await this.prisma.integrationConfig.findMany({
-      where: {
-        type: {
-          in: [...CATALOG_PROVIDER_KEYS],
-        },
-      },
-      orderBy: { type: 'asc' },
-    });
+    const catalogIntegrations = await this.db
+      .select()
+      .from(integrationConfig)
+      .where(inArray(integrationConfig.type, [...CATALOG_PROVIDER_KEYS]))
+      .orderBy(asc(integrationConfig.type));
 
     return instanceCatalogProviderTypeFromIntegrations(catalogIntegrations);
   }
 
-  private catalogProviderSelectionConfig(): Prisma.InputJsonValue {
-    return buildCatalogProviderSelectionConfig() as Prisma.InputJsonValue;
+  private catalogProviderSelectionConfig(): unknown {
+    return buildCatalogProviderSelectionConfig();
   }
 
   private normalizeInput(value: string | null | undefined): string | null {

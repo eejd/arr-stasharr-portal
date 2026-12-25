@@ -8,7 +8,7 @@ import {
   Post,
   Put,
 } from '@nestjs/common';
-import { IntegrationType } from '@prisma/client';
+import { IntegrationType } from '../db/schema';
 import { IntegrationResponseDto } from './dto/integration-response.dto';
 import { IntegrationTestResponseDto } from './dto/integration-test-response.dto';
 import { UpdateIntegrationDto } from './dto/update-integration.dto';

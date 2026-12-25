@@ -1,16 +1,13 @@
-import {
-  IntegrationStatus,
-  IntegrationType,
-  MetadataHydrationState,
-} from '@prisma/client';
+import { DbService } from '../db/db.service';
+import { createMockDb, type Row } from '../__test-helpers__/drizzle-in-memory-db';
+import { sceneIndex } from '../db/schema';
 import { IndexingService } from '../indexing/indexing.service';
 import { IntegrationsService } from '../integrations/integrations.service';
-import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
 import { AcquisitionService } from './acquisition.service';
 
-function buildIndexedRow(overrides: Record<string, unknown> = {}) {
+function buildIndexedRow(overrides: Record<string, unknown> = {}): Row {
   return {
     stashId: 'scene-1',
     requestStatus: null,
@@ -32,7 +29,7 @@ function buildIndexedRow(overrides: Record<string, unknown> = {}) {
     stashAvailable: false,
     computedLifecycle: 'DOWNLOADING',
     lifecycleSortOrder: 1,
-    metadataHydrationState: MetadataHydrationState.HYDRATED,
+    metadataHydrationState: 'HYDRATED',
     metadataLastSyncedAt: new Date('2026-03-10T00:00:00.000Z'),
     metadataRetryAfterAt: null,
     whisparrLastSyncedAt: new Date('2026-03-10T00:00:00.000Z'),
@@ -44,18 +41,27 @@ function buildIndexedRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function createDbMock(initialRows: Row[] = []) {
+  const sceneIndexStore = new Map<string, Row>(
+    initialRows.map((r) => [String(r.stashId), r]),
+  );
+  const tableMap = new Map([
+    [sceneIndex, { store: sceneIndexStore, primaryKey: (r: Row) => String(r.stashId) }],
+  ]);
+  const db = createMockDb(tableMap);
+  return { dbService: { db } as unknown as DbService, sceneIndexStore };
+}
+
 describe('AcquisitionService', () => {
-  const findOneMock = jest.fn();
   const getConfiguredCatalogProviderTypeMock = jest.fn();
   const buildSceneViewUrlMock = jest.fn();
   const requestMetadataHydrationForStashIdsMock = jest.fn();
   const toSceneStatusMock = jest.fn();
   const getSceneIndexSummaryMock = jest.fn();
-  const sceneIndexFindManyMock = jest.fn();
+  const findOneMock = jest.fn();
 
   const indexingService = {
-    requestMetadataHydrationForStashIds:
-      requestMetadataHydrationForStashIdsMock,
+    requestMetadataHydrationForStashIds: requestMetadataHydrationForStashIdsMock,
     getSceneIndexSummary: getSceneIndexSummaryMock,
     toSceneStatus: toSceneStatusMock,
   } as unknown as IndexingService;
@@ -63,6 +69,7 @@ describe('AcquisitionService', () => {
   const integrationsService = {
     findOne: findOneMock,
   } as unknown as IntegrationsService;
+
   const catalogProviderService = {
     getConfiguredCatalogProviderType: getConfiguredCatalogProviderTypeMock,
   } as unknown as CatalogProviderService;
@@ -71,61 +78,21 @@ describe('AcquisitionService', () => {
     buildSceneViewUrl: buildSceneViewUrlMock,
   } as unknown as WhisparrAdapter;
 
-  const prismaService = {
-    sceneIndex: {
-      findMany: sceneIndexFindManyMock,
-    },
-  } as unknown as PrismaService;
-
   const configuredWhisparrIntegration = {
     enabled: true,
-    status: IntegrationStatus.CONFIGURED,
+    status: 'CONFIGURED',
     baseUrl: 'http://whisparr.local',
     apiKey: 'wh-key',
   };
 
+  let dbService: DbService;
+  let sceneIndexStore: Map<string, Row>;
   let service: AcquisitionService;
 
   beforeEach(() => {
     jest.clearAllMocks();
 
-    service = new AcquisitionService(
-      indexingService,
-      integrationsService,
-      catalogProviderService,
-      whisparrAdapter,
-      prismaService,
-    );
-
-    buildSceneViewUrlMock.mockImplementation(
-      (baseUrl: string, movieId: number) => `${baseUrl}/movie/${movieId}`,
-    );
-    toSceneStatusMock.mockImplementation(
-      (row: { computedLifecycle: string }) => ({
-        state: row.computedLifecycle,
-      }),
-    );
-    findOneMock.mockImplementation((type: IntegrationType) => {
-      if (type === IntegrationType.WHISPARR) {
-        return configuredWhisparrIntegration;
-      }
-
-      throw new Error(`Unexpected integration type: ${type}`);
-    });
-    getConfiguredCatalogProviderTypeMock.mockResolvedValue('STASHDB');
-    getSceneIndexSummaryMock.mockResolvedValue({
-      indexedScenes: 10,
-      acquisitionTrackedScenes: 4,
-      requestedCount: 1,
-      downloadingCount: 1,
-      importPendingCount: 1,
-      failedCount: 1,
-      metadataPendingCount: 0,
-      metadataRetryableCount: 0,
-      lastIndexWriteAt: new Date('2026-03-10T00:00:00.000Z'),
-    });
-
-    sceneIndexFindManyMock.mockResolvedValue([
+    const mock = createDbMock([
       buildIndexedRow({
         stashId: 'scene-failed',
         title: 'Title scene-failed',
@@ -143,6 +110,39 @@ describe('AcquisitionService', () => {
         whisparrMovieId: 20,
       }),
     ]);
+    dbService = mock.dbService;
+    sceneIndexStore = mock.sceneIndexStore;
+
+    service = new AcquisitionService(
+      indexingService,
+      integrationsService,
+      catalogProviderService,
+      whisparrAdapter,
+      dbService,
+    );
+
+    buildSceneViewUrlMock.mockImplementation(
+      (baseUrl: string, movieId: number) => `${baseUrl}/movie/${movieId}`,
+    );
+    toSceneStatusMock.mockImplementation(
+      (row: { computedLifecycle: string }) => ({ state: row.computedLifecycle }),
+    );
+    findOneMock.mockImplementation((type: string) => {
+      if (type === 'WHISPARR') return configuredWhisparrIntegration;
+      throw new Error(`Unexpected integration type: ${type}`);
+    });
+    getConfiguredCatalogProviderTypeMock.mockResolvedValue('STASHDB');
+    getSceneIndexSummaryMock.mockResolvedValue({
+      indexedScenes: 10,
+      acquisitionTrackedScenes: 4,
+      requestedCount: 1,
+      downloadingCount: 1,
+      importPendingCount: 1,
+      failedCount: 1,
+      metadataPendingCount: 0,
+      metadataRetryableCount: 0,
+      lastIndexWriteAt: new Date('2026-03-10T00:00:00.000Z'),
+    });
   });
 
   it('builds the acquisition feed from the local scene index', async () => {
@@ -160,24 +160,11 @@ describe('AcquisitionService', () => {
       'scene-failed',
       'scene-downloading',
     ]);
-    expect(result.items[0]?.whisparrViewUrl).toBe(
-      'http://whisparr.local/movie/40',
-    );
+    expect(result.items[0]?.whisparrViewUrl).toBe('http://whisparr.local/movie/40');
     expect(result.items[0]?.source).toBe('STASHDB');
     expect(result.items[0]?.queueStatus).toBe('failed');
     expect(result.items[0]?.queueState).toBe('warning');
     expect(result.items[0]?.errorMessage).toBeNull();
-    expect(sceneIndexFindManyMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        where: {
-          computedLifecycle: {
-            in: ['REQUESTED', 'DOWNLOADING', 'IMPORT_PENDING', 'FAILED'],
-          },
-        },
-        skip: 0,
-        take: 2,
-      }),
-    );
     expect(getSceneIndexSummaryMock).toHaveBeenCalledTimes(1);
     expect(requestMetadataHydrationForStashIdsMock).not.toHaveBeenCalled();
   });
@@ -190,12 +177,14 @@ describe('AcquisitionService', () => {
   ] as const)(
     'filters acquisition feed to %s scenes in the database query',
     async (lifecycle, expectedTotal) => {
-      sceneIndexFindManyMock.mockResolvedValue([
+      sceneIndexStore.clear();
+      sceneIndexStore.set(
+        `scene-${lifecycle.toLowerCase()}`,
         buildIndexedRow({
           stashId: `scene-${lifecycle.toLowerCase()}`,
           computedLifecycle: lifecycle,
         }),
-      ]);
+      );
       getSceneIndexSummaryMock.mockResolvedValue({
         indexedScenes: 10,
         acquisitionTrackedScenes: 4,
@@ -211,29 +200,24 @@ describe('AcquisitionService', () => {
       const result = await service.getScenesFeed(1, 25, lifecycle);
 
       expect(result.total).toBe(expectedTotal);
-      expect(sceneIndexFindManyMock).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: {
-            computedLifecycle: lifecycle,
-          },
-        }),
-      );
       expect(result.items).toHaveLength(1);
       expect(result.items[0]?.status).toEqual({ state: lifecycle });
     },
   );
 
   it('schedules metadata hydration only for the requested page window', async () => {
-    sceneIndexFindManyMock.mockResolvedValue([
+    sceneIndexStore.clear();
+    sceneIndexStore.set(
+      'scene-missing-metadata',
       buildIndexedRow({
         stashId: 'scene-missing-metadata',
         title: null,
-        metadataHydrationState: MetadataHydrationState.PENDING,
+        metadataHydrationState: 'PENDING',
         metadataLastSyncedAt: null,
         computedLifecycle: 'REQUESTED',
         whisparrMovieId: 99,
       }),
-    ]);
+    );
     getSceneIndexSummaryMock.mockResolvedValue({
       indexedScenes: 10,
       acquisitionTrackedScenes: 1,

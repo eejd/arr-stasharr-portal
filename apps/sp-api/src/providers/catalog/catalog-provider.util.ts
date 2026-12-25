@@ -1,4 +1,4 @@
-import { IntegrationStatus } from '@prisma/client';
+import { IntegrationStatus } from '../../db/schema';
 
 export const CATALOG_PROVIDER_KEYS = ['STASHDB', 'FANSDB'] as const;
 const CATALOG_PROVIDER_SELECTION_KEY = 'selectedForInstanceCatalogProvider';

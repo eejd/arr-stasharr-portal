@@ -1,7 +1,7 @@
 import {
   IntegrationType,
   RuntimeHealthServiceKey,
-} from '@prisma/client';
+} from '../db/schema';
 
 const INTEGRATION_RUNTIME_HEALTH_SERVICE_MAP: Record<
   IntegrationType,

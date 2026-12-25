@@ -1,4 +1,4 @@
-import { RequestStatus } from '@prisma/client';
+import { RequestStatus } from '../db/schema';
 import { resolveSceneStatus } from './scene-status.resolver';
 
 describe('resolveSceneStatus', () => {

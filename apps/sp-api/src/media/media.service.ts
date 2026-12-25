@@ -3,15 +3,19 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
+import { eq } from 'drizzle-orm';
 import { StashAdapter, type StashProtectedAssetResponse } from '../providers/stash/stash.adapter';
-import { PrismaService } from '../prisma/prisma.service';
+import { DbService } from '../db/db.service';
+import { integrationConfig } from '../db/schema';
 
 @Injectable()
 export class MediaService {
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly dbService: DbService,
     private readonly stashAdapter: StashAdapter,
   ) {}
+
+  private get db() { return this.dbService.db; }
 
   async getStashSceneScreenshot(sceneId: string): Promise<StashProtectedAssetResponse> {
     const config = await this.getStashConfig();
@@ -34,9 +38,11 @@ export class MediaService {
   }
 
   private async getStashConfig(): Promise<{ baseUrl: string; apiKey?: string | null }> {
-    const integration = await this.prisma.integrationConfig.findUnique({
-      where: { type: 'STASH' },
-    });
+    const [integration] = await this.db
+      .select()
+      .from(integrationConfig)
+      .where(eq(integrationConfig.type, 'STASH'))
+      .limit(1);
     const baseUrl = integration?.baseUrl?.trim();
 
     if (!integration || !integration.enabled || integration.status !== 'CONFIGURED' || !baseUrl) {

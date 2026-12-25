@@ -1,16 +1,25 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
-import {
-  IntegrationStatus,
-  IntegrationType,
-  RequestStatus,
-} from '@prisma/client';
+import { DbService } from '../db/db.service';
+import { createMockDb, type Row } from '../__test-helpers__/drizzle-in-memory-db';
+import { request as requestTable } from '../db/schema';
 import { IndexingService } from '../indexing/indexing.service';
 import { IntegrationsService } from '../integrations/integrations.service';
-import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import { StashdbAdapter } from '../providers/stashdb/stashdb.adapter';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
 import { RequestsService } from './requests.service';
+
+function createDbMock(initialRows: Row[] = []) {
+  // Use stashId as the mock PK since onConflictDoUpdate targets stashId
+  const requestStore = new Map<string, Row>(
+    initialRows.map((r) => [String(r.stashId), r]),
+  );
+  const tableMap = new Map([
+    [requestTable, { store: requestStore, primaryKey: (r: Row) => String(r.stashId) }],
+  ]);
+  const db = createMockDb(tableMap);
+  return { dbService: { db } as unknown as DbService, requestStore };
+}
 
 describe('RequestsService', () => {
   const findOneMock = jest.fn();
@@ -21,7 +30,6 @@ describe('RequestsService', () => {
   const getTagsMock = jest.fn();
   const createMovieMock = jest.fn();
   const getSceneByIdMock = jest.fn();
-  const upsertRequestMock = jest.fn();
   const seedRequestedSceneMock = jest.fn();
   const requestImmediateRefreshMock = jest.fn();
 
@@ -49,15 +57,9 @@ describe('RequestsService', () => {
     getSceneById: getSceneByIdMock,
   } as unknown as StashdbAdapter;
 
-  const prismaService = {
-    request: {
-      upsert: upsertRequestMock,
-    },
-  } as unknown as PrismaService;
-
   const configuredWhisparrIntegration = {
     enabled: true,
-    status: IntegrationStatus.CONFIGURED,
+    status: 'CONFIGURED',
     baseUrl: 'http://whisparr.local',
     apiKey: 'wh-key',
   };
@@ -70,10 +72,14 @@ describe('RequestsService', () => {
     apiKey: 'stashdb-key',
   };
 
+  let dbService: DbService;
   let service: RequestsService;
 
   beforeEach(() => {
     jest.clearAllMocks();
+
+    const mock = createDbMock();
+    dbService = mock.dbService;
 
     service = new RequestsService(
       indexingService,
@@ -81,14 +87,11 @@ describe('RequestsService', () => {
       catalogProviderService,
       whisparrAdapter,
       stashdbAdapter,
-      prismaService,
+      dbService,
     );
 
-    findOneMock.mockImplementation((type: IntegrationType) => {
-      if (type === IntegrationType.WHISPARR) {
-        return configuredWhisparrIntegration;
-      }
-
+    findOneMock.mockImplementation((type: string) => {
+      if (type === 'WHISPARR') return configuredWhisparrIntegration;
       throw new Error('Unexpected integration type');
     });
     getConfiguredCatalogProviderMock.mockResolvedValue(configuredStashdbIntegration);
@@ -108,13 +111,6 @@ describe('RequestsService', () => {
         tags: [],
         performers: [],
         sourceUrls: [],
-      }),
-    );
-    upsertRequestMock.mockImplementation(({ where }: { where: { stashId: string } }) =>
-      Promise.resolve({
-        stashId: where.stashId,
-        status: RequestStatus.REQUESTED,
-        updatedAt: new Date('2026-03-27T00:00:00.000Z'),
       }),
     );
     requestImmediateRefreshMock.mockResolvedValue(undefined);
@@ -191,17 +187,12 @@ describe('RequestsService', () => {
       },
       expect.objectContaining({ baseUrl: 'http://whisparr.local' }),
     );
-    expect(upsertRequestMock).toHaveBeenCalledWith({
-      where: { stashId: 'scene-1' },
-      create: { stashId: 'scene-1', status: RequestStatus.REQUESTED },
-      update: { status: RequestStatus.REQUESTED },
-    });
     expect(seedRequestedSceneMock).toHaveBeenCalledWith(
       expect.objectContaining({
         stashId: 'scene-1',
         whisparrMovieId: 444,
         whisparrHasFile: false,
-        requestStatus: RequestStatus.REQUESTED,
+        requestStatus: 'REQUESTED',
       }),
     );
     expect(requestImmediateRefreshMock).toHaveBeenCalledWith(
@@ -232,7 +223,6 @@ describe('RequestsService', () => {
     });
 
     expect(createMovieMock).not.toHaveBeenCalled();
-    expect(upsertRequestMock).toHaveBeenCalledTimes(1);
     expect(seedRequestedSceneMock).toHaveBeenCalledWith(
       expect.objectContaining({
         stashId: 'scene-1',

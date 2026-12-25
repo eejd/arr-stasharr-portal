@@ -6,7 +6,9 @@ import {
 } from '@nestjs/common';
 import * as argon2 from 'argon2';
 import type { Request, Response } from 'express';
-import { PrismaService } from '../prisma/prisma.service';
+import { and, count, eq, ne } from 'drizzle-orm';
+import { DbService } from '../db/db.service';
+import { adminSession, adminUser } from '../db/schema';
 import { BootstrapAdminDto } from './dto/bootstrap-admin.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
 import { LoginDto } from './dto/login.dto';
@@ -19,17 +21,33 @@ import {
 import { LoginAttemptService } from './login-attempt.service';
 import { SessionCookieService } from './session-cookie.service';
 
-type AdminSessionRecord = Awaited<ReturnType<AuthService['loadSessionRecord']>>;
+type AdminSessionRecord = {
+  id: string;
+  userId: string;
+  sessionVersion: number;
+  expiresAt: Date;
+  lastSeenAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+  user: {
+    id: string;
+    username: string;
+    normalizedUsername: string;
+    sessionVersion: number;
+  };
+};
 
 @Injectable()
 export class AuthService {
   private static readonly SESSION_TOUCH_INTERVAL_MS = 15 * 60 * 1000;
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly dbService: DbService,
     private readonly sessionCookieService: SessionCookieService,
     private readonly loginAttemptService: LoginAttemptService,
   ) {}
+
+  private get db() { return this.dbService.db; }
 
   async getStatus(
     request: Request,
@@ -49,14 +67,19 @@ export class AuthService {
 
     let user;
     try {
-      user = await this.prisma.adminUser.create({
-        data: {
+      const [created] = await this.db
+        .insert(adminUser)
+        .values({
+          id: crypto.randomUUID(),
           singletonKey: 1,
           username: dto.username.trim(),
           normalizedUsername: normalizeUsername(dto.username),
           passwordHash,
-        },
-      });
+          sessionVersion: 1,
+          updatedAt: new Date(),
+        })
+        .returning();
+      user = created;
     } catch (error) {
       if (isUniqueConstraintError(error)) {
         throw new ConflictException('Bootstrap is no longer available.');
@@ -95,14 +118,17 @@ export class AuthService {
 
     this.assertLoginAllowed(ipAddress, normalizedUsername);
 
-    const adminUser = await this.prisma.adminUser.findUnique({
-      where: {
-        normalizedUsername,
-      },
-    });
+    const [foundUser] = await this.db
+      .select()
+      .from(adminUser)
+      .where(eq(adminUser.normalizedUsername, normalizedUsername))
+      .limit(1);
 
-    if (!adminUser) {
-      if ((await this.prisma.adminUser.count()) === 0) {
+    if (!foundUser) {
+      const [{ userCount }] = await this.db
+        .select({ userCount: count() })
+        .from(adminUser);
+      if (Number(userCount) === 0) {
         throw new ConflictException('Bootstrap is required before logging in.');
       }
 
@@ -111,7 +137,7 @@ export class AuthService {
     }
 
     const passwordMatches = await argon2.verify(
-      adminUser.passwordHash,
+      foundUser.passwordHash,
       dto.password,
     );
     if (!passwordMatches) {
@@ -121,8 +147,8 @@ export class AuthService {
 
     this.clearLoginFailures(ipAddress, normalizedUsername);
     const sessionId = await this.startSession(
-      adminUser.id,
-      adminUser.sessionVersion,
+      foundUser.id,
+      foundUser.sessionVersion,
       response,
     );
     return this.toStatus(
@@ -130,10 +156,10 @@ export class AuthService {
         bootstrapRequired: false,
         authenticated: true,
         user: {
-          id: adminUser.id,
-          username: adminUser.username,
-          normalizedUsername: adminUser.normalizedUsername,
-          sessionVersion: adminUser.sessionVersion,
+          id: foundUser.id,
+          username: foundUser.username,
+          normalizedUsername: foundUser.normalizedUsername,
+          sessionVersion: foundUser.sessionVersion,
         },
         sessionId,
       }),
@@ -146,15 +172,14 @@ export class AuthService {
   ): Promise<AuthStatusResponse> {
     const authContext = await this.resolveRequestAuth(request, response);
     if (authContext.sessionId) {
-      await this.prisma.adminSession.deleteMany({
-        where: {
-          id: authContext.sessionId,
-        },
-      });
+      await this.db
+        .delete(adminSession)
+        .where(eq(adminSession.id, authContext.sessionId));
     }
 
     this.sessionCookieService.clearSessionCookie(response);
-    const bootstrapRequired = (await this.prisma.adminUser.count()) === 0;
+    const [{ userCount }] = await this.db.select({ userCount: count() }).from(adminUser);
+    const bootstrapRequired = Number(userCount) === 0;
 
     const unauthenticatedStatus: RequestAuthContext = {
       bootstrapRequired,
@@ -176,18 +201,18 @@ export class AuthService {
       request,
       response,
     );
-    const adminUser = await this.prisma.adminUser.findUnique({
-      where: {
-        id: authContext.user.id,
-      },
-    });
+    const [foundUser] = await this.db
+      .select()
+      .from(adminUser)
+      .where(eq(adminUser.id, authContext.user.id))
+      .limit(1);
 
-    if (!adminUser) {
+    if (!foundUser) {
       throw new UnauthorizedException('Authentication required.');
     }
 
     const currentPasswordMatches = await argon2.verify(
-      adminUser.passwordHash,
+      foundUser.passwordHash,
       dto.currentPassword,
     );
 
@@ -201,40 +226,39 @@ export class AuthService {
       );
     }
 
-    const nextSessionVersion = adminUser.sessionVersion + 1;
+    const nextSessionVersion = foundUser.sessionVersion + 1;
     const nextExpiresAt = this.buildSessionExpiry();
+    const now = new Date();
 
-    await this.prisma.$transaction([
-      this.prisma.adminUser.update({
-        where: {
-          id: adminUser.id,
-        },
-        data: {
+    await this.db.transaction(async (tx) => {
+      await tx
+        .update(adminUser)
+        .set({
           passwordHash: await argon2.hash(dto.newPassword, {
             type: argon2.argon2id,
           }),
           sessionVersion: nextSessionVersion,
-        },
-      }),
-      this.prisma.adminSession.update({
-        where: {
-          id: authContext.sessionId,
-        },
-        data: {
+          updatedAt: now,
+        })
+        .where(eq(adminUser.id, foundUser.id));
+      await tx
+        .update(adminSession)
+        .set({
           sessionVersion: nextSessionVersion,
           expiresAt: nextExpiresAt,
-          lastSeenAt: new Date(),
-        },
-      }),
-      this.prisma.adminSession.deleteMany({
-        where: {
-          userId: adminUser.id,
-          id: {
-            not: authContext.sessionId,
-          },
-        },
-      }),
-    ]);
+          lastSeenAt: now,
+          updatedAt: now,
+        })
+        .where(eq(adminSession.id, authContext.sessionId));
+      await tx
+        .delete(adminSession)
+        .where(
+          and(
+            eq(adminSession.userId, foundUser.id),
+            ne(adminSession.id, authContext.sessionId),
+          ),
+        );
+    });
 
     this.sessionCookieService.setSessionCookie(
       response,
@@ -261,8 +285,8 @@ export class AuthService {
       return authenticatedRequest.authContext;
     }
 
-    const adminUserCount = await this.prisma.adminUser.count();
-    if (adminUserCount === 0) {
+    const [{ userCount }] = await this.db.select({ userCount: count() }).from(adminUser);
+    if (Number(userCount) === 0) {
       if (response) {
         this.sessionCookieService.clearSessionCookie(response);
       }
@@ -302,11 +326,7 @@ export class AuthService {
     }
 
     if (session.expiresAt.getTime() <= Date.now()) {
-      await this.prisma.adminSession.deleteMany({
-        where: {
-          id: session.id,
-        },
-      });
+      await this.db.delete(adminSession).where(eq(adminSession.id, session.id));
       if (response) {
         this.sessionCookieService.clearSessionCookie(response);
       }
@@ -323,11 +343,7 @@ export class AuthService {
       !session.user ||
       session.sessionVersion !== session.user.sessionVersion
     ) {
-      await this.prisma.adminSession.deleteMany({
-        where: {
-          id: session.id,
-        },
-      });
+      await this.db.delete(adminSession).where(eq(adminSession.id, session.id));
       if (response) {
         this.sessionCookieService.clearSessionCookie(response);
       }
@@ -389,13 +405,18 @@ export class AuthService {
     response: Response,
   ): Promise<string> {
     const expiresAt = this.buildSessionExpiry();
-    const session = await this.prisma.adminSession.create({
-      data: {
+    const now = new Date();
+    const [session] = await this.db
+      .insert(adminSession)
+      .values({
+        id: crypto.randomUUID(),
         userId,
         sessionVersion,
         expiresAt,
-      },
-    });
+        lastSeenAt: now,
+        updatedAt: now,
+      })
+      .returning();
 
     this.sessionCookieService.setSessionCookie(response, session.id, expiresAt);
     return session.id;
@@ -405,26 +426,33 @@ export class AuthService {
     return new Date(Date.now() + this.sessionCookieService.sessionTtlMs);
   }
 
-  private async loadSessionRecord(sessionId: string) {
-    return this.prisma.adminSession.findUnique({
-      where: {
-        id: sessionId,
-      },
-      include: {
+  private async loadSessionRecord(sessionId: string): Promise<AdminSessionRecord | null> {
+    const [row] = await this.db
+      .select({
+        id: adminSession.id,
+        userId: adminSession.userId,
+        sessionVersion: adminSession.sessionVersion,
+        expiresAt: adminSession.expiresAt,
+        lastSeenAt: adminSession.lastSeenAt,
+        createdAt: adminSession.createdAt,
+        updatedAt: adminSession.updatedAt,
         user: {
-          select: {
-            id: true,
-            username: true,
-            normalizedUsername: true,
-            sessionVersion: true,
-          },
+          id: adminUser.id,
+          username: adminUser.username,
+          normalizedUsername: adminUser.normalizedUsername,
+          sessionVersion: adminUser.sessionVersion,
         },
-      },
-    });
+      })
+      .from(adminSession)
+      .innerJoin(adminUser, eq(adminSession.userId, adminUser.id))
+      .where(eq(adminSession.id, sessionId))
+      .limit(1);
+
+    return row ?? null;
   }
 
   private async touchSessionIfNeeded(
-    session: NonNullable<AdminSessionRecord>,
+    session: AdminSessionRecord,
     response?: Response,
   ): Promise<void> {
     if (!response) {
@@ -439,15 +467,14 @@ export class AuthService {
     }
 
     const expiresAt = this.buildSessionExpiry();
-    await this.prisma.adminSession.update({
-      where: {
-        id: session.id,
-      },
-      data: {
+    await this.db
+      .update(adminSession)
+      .set({
         expiresAt,
         lastSeenAt: new Date(),
-      },
-    });
+        updatedAt: new Date(),
+      })
+      .where(eq(adminSession.id, session.id));
     this.sessionCookieService.setSessionCookie(response, session.id, expiresAt);
   }
 
@@ -512,21 +539,17 @@ export class AuthService {
     (request as AuthenticatedRequest).authContext = authContext;
     return authContext;
   }
-
-  private clearCachedRequestAuth(request: Request): void {
-    delete (request as AuthenticatedRequest).authContext;
-  }
 }
 
 function normalizeUsername(username: string): string {
   return username.trim().toLowerCase();
 }
 
-function isUniqueConstraintError(error: unknown): error is { code: string } {
+function isUniqueConstraintError(error: unknown): boolean {
   return (
     typeof error === 'object' &&
     error !== null &&
     'code' in error &&
-    error.code === 'P2002'
+    (error as { code: unknown }).code === '23505'
   );
 }

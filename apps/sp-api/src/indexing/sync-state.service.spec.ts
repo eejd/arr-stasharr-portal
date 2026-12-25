@@ -1,133 +1,30 @@
-import { SyncJobStatus } from '@prisma/client';
-import { PrismaService } from '../prisma/prisma.service';
+import { DbService } from '../db/db.service';
+import { createMockDb, type Row } from '../__test-helpers__/drizzle-in-memory-db';
+import { syncState, SyncJobStatus } from '../db/schema';
 import { SyncStateService } from './sync-state.service';
 
+function createDbMock(initialRows: Row[] = []) {
+  const syncStateStore = new Map<string, Row>(
+    initialRows.map((row) => [String(row.jobName), row]),
+  );
+
+  const tableMap = new Map([
+    [syncState, { store: syncStateStore, primaryKey: (r: Row) => String(r.jobName) }],
+  ]);
+
+  const db = createMockDb(tableMap);
+  return { dbService: { db } as unknown as DbService, syncStateStore };
+}
+
 describe('SyncStateService', () => {
-  const syncStateStore = new Map<string, Record<string, unknown>>();
-
-  const prisma = {
-    syncState: {
-      findMany: jest.fn(async () =>
-        Array.from(syncStateStore.values()).sort((left, right) =>
-          String(left.jobName).localeCompare(String(right.jobName)),
-        ),
-      ),
-      findUnique: jest.fn(
-        async ({ where }: { where: { jobName: string } }) =>
-          syncStateStore.get(where.jobName) ?? null,
-      ),
-      upsert: jest.fn(
-        async ({
-          where,
-          create,
-          update,
-        }: {
-          where: { jobName: string };
-          create: Record<string, unknown>;
-          update?: Record<string, unknown>;
-        }) => {
-          const existing = syncStateStore.get(where.jobName);
-          if (existing) {
-            const next = {
-              ...existing,
-              ...(update ?? {}),
-            };
-            syncStateStore.set(where.jobName, next);
-            return next;
-          }
-
-          const next = {
-            jobName: where.jobName,
-            status: SyncJobStatus.IDLE,
-            startedAt: null,
-            finishedAt: null,
-            leaseUntil: null,
-            cursor: null,
-            lastError: null,
-            lastSuccessAt: null,
-            lastDurationMs: null,
-            lastProcessedCount: null,
-            lastUpdatedCount: null,
-            lastRunReason: null,
-            createdAt: new Date('2026-03-27T00:00:00.000Z'),
-            updatedAt: new Date('2026-03-27T00:00:00.000Z'),
-            ...create,
-          };
-          syncStateStore.set(where.jobName, next);
-          return next;
-        },
-      ),
-      updateMany: jest.fn(
-        async ({
-          where,
-          data,
-        }: {
-          where: {
-            jobName: string;
-            OR: Array<{ leaseUntil: null } | { leaseUntil: { lte: Date } }>;
-          };
-          data: Record<string, unknown>;
-        }) => {
-          const existing = syncStateStore.get(where.jobName);
-          if (!existing) {
-            return { count: 0 };
-          }
-
-          const leaseUntil = existing.leaseUntil as Date | null;
-          const claimable = where.OR.some((condition) => {
-            if ('leaseUntil' in condition && condition.leaseUntil === null) {
-              return leaseUntil === null;
-            }
-
-            const nextLease = (condition as { leaseUntil: { lte: Date } })
-              .leaseUntil;
-            return (
-              leaseUntil instanceof Date &&
-              leaseUntil.getTime() <= nextLease.lte.getTime()
-            );
-          });
-
-          if (!claimable) {
-            return { count: 0 };
-          }
-
-          syncStateStore.set(where.jobName, {
-            ...existing,
-            ...data,
-          });
-          return { count: 1 };
-        },
-      ),
-      update: jest.fn(
-        async ({
-          where,
-          data,
-        }: {
-          where: { jobName: string };
-          data: Record<string, unknown>;
-        }) => {
-          const existing = syncStateStore.get(where.jobName);
-          if (!existing) {
-            throw new Error(`Missing sync state: ${where.jobName}`);
-          }
-
-          const next = {
-            ...existing,
-            ...data,
-          };
-          syncStateStore.set(where.jobName, next);
-          return next;
-        },
-      ),
-    },
-  } as unknown as PrismaService;
-
   let service: SyncStateService;
+  let dbService: DbService;
 
   beforeEach(() => {
-    syncStateStore.clear();
+    const mock = createDbMock();
+    dbService = mock.dbService;
     jest.clearAllMocks();
-    service = new SyncStateService(prisma);
+    service = new SyncStateService(dbService);
   });
 
   it('prevents concurrent runs of the same job lease', async () => {

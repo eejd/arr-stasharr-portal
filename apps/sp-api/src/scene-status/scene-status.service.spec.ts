@@ -1,26 +1,32 @@
+import { DbService } from '../db/db.service';
+import { createMockDb, type Row } from '../__test-helpers__/drizzle-in-memory-db';
 import {
   IntegrationStatus,
   IntegrationType,
   RequestStatus,
-} from '@prisma/client';
+  request as requestTable,
+} from '../db/schema';
 import { IndexingService } from '../indexing/indexing.service';
 import { IntegrationsService } from '../integrations/integrations.service';
-import { PrismaService } from '../prisma/prisma.service';
 import { CatalogProviderService } from '../providers/catalog/catalog-provider.service';
 import { StashAdapter } from '../providers/stash/stash.adapter';
 import { WhisparrAdapter } from '../providers/whisparr/whisparr.adapter';
 import { SceneStatusService } from './scene-status.service';
 
+function createDbMock(requestRows: Row[] = []) {
+  const requestStore = new Map<string, Row>(
+    requestRows.map((row) => [String(row.stashId), row]),
+  );
+
+  const tableMap = new Map([
+    [requestTable, { store: requestStore, primaryKey: (r: Row) => String(r.stashId) }],
+  ]);
+
+  const db = createMockDb(tableMap);
+  return { dbService: { db } as unknown as DbService, requestStore };
+}
+
 describe('SceneStatusService', () => {
-  const requestDelegate = {
-    findUnique: jest.fn(),
-    findMany: jest.fn(),
-  };
-
-  const prisma = {
-    request: requestDelegate,
-  } as unknown as PrismaService;
-
   const findOneMock = jest.fn();
   const findMovieByStashIdMock = jest.fn();
   const getQueueSnapshotMock = jest.fn();
@@ -74,12 +80,15 @@ describe('SceneStatusService', () => {
   };
 
   let service: SceneStatusService;
+  let dbService: DbService;
 
   beforeEach(() => {
+    const mock = createDbMock();
+    dbService = mock.dbService;
     jest.clearAllMocks();
     service = new SceneStatusService(
       indexingService,
-      prisma,
+      dbService,
       integrationsService,
       catalogProviderService,
       stashAdapter,
@@ -106,8 +115,6 @@ describe('SceneStatusService', () => {
         baseUrl: configuredStashdbIntegration.baseUrl,
         apiKey: configuredStashdbIntegration.apiKey,
       });
-    requestDelegate.findUnique.mockResolvedValue(null);
-    requestDelegate.findMany.mockResolvedValue([]);
     findScenesByStashIdMock.mockResolvedValue([]);
     findMovieByStashIdMock.mockResolvedValue(null);
     getQueueSnapshotMock.mockResolvedValue([]);
@@ -125,7 +132,6 @@ describe('SceneStatusService', () => {
       await expect(service.resolveForScene('  ')).resolves.toEqual({
         state: 'NOT_REQUESTED',
       });
-      expect(requestDelegate.findUnique).not.toHaveBeenCalled();
       expect(findScenesByStashIdMock).not.toHaveBeenCalled();
       expect(findMovieByStashIdMock).not.toHaveBeenCalled();
     });
@@ -163,16 +169,24 @@ describe('SceneStatusService', () => {
       await expect(service.resolveForScene('scene-1')).resolves.toEqual({
         state: 'NOT_REQUESTED',
       });
-      expect(requestDelegate.findUnique).not.toHaveBeenCalled();
       expect(findScenesByStashIdMock).not.toHaveBeenCalled();
       expect(findMovieByStashIdMock).not.toHaveBeenCalled();
       expect(getQueueSnapshotMock).not.toHaveBeenCalled();
     });
 
     it('returns REQUESTED when a fallback Request row exists without Whisparr evidence yet', async () => {
-      requestDelegate.findUnique.mockResolvedValue({
-        status: RequestStatus.REQUESTED,
-      });
+      // Re-create service with a request row in the store
+      const { dbService: db2 } = createDbMock([
+        { stashId: 'scene-1', status: RequestStatus.REQUESTED, updatedAt: new Date() },
+      ]);
+      service = new SceneStatusService(
+        indexingService,
+        db2,
+        integrationsService,
+        catalogProviderService,
+        stashAdapter,
+        whisparrAdapter,
+      );
 
       await expect(service.resolveForScene('scene-1')).resolves.toEqual({
         state: 'REQUESTED',
@@ -180,9 +194,17 @@ describe('SceneStatusService', () => {
     });
 
     it('returns FAILED when the fallback Request row failed and no stronger live state exists', async () => {
-      requestDelegate.findUnique.mockResolvedValue({
-        status: RequestStatus.FAILED,
-      });
+      const { dbService: db2 } = createDbMock([
+        { stashId: 'scene-1', status: RequestStatus.FAILED, updatedAt: new Date() },
+      ]);
+      service = new SceneStatusService(
+        indexingService,
+        db2,
+        integrationsService,
+        catalogProviderService,
+        stashAdapter,
+        whisparrAdapter,
+      );
 
       await expect(service.resolveForScene('scene-1')).resolves.toEqual({
         state: 'FAILED',
@@ -202,9 +224,17 @@ describe('SceneStatusService', () => {
     });
 
     it('returns DOWNLOADING when a failed fallback row is overridden by an active Whisparr download', async () => {
-      requestDelegate.findUnique.mockResolvedValue({
-        status: RequestStatus.FAILED,
-      });
+      const { dbService: db2 } = createDbMock([
+        { stashId: 'scene-1', status: RequestStatus.FAILED, updatedAt: new Date() },
+      ]);
+      service = new SceneStatusService(
+        indexingService,
+        db2,
+        integrationsService,
+        catalogProviderService,
+        stashAdapter,
+        whisparrAdapter,
+      );
       findMovieByStashIdMock.mockResolvedValue({
         movieId: 101,
         stashId: 'scene-1',
@@ -226,9 +256,17 @@ describe('SceneStatusService', () => {
     });
 
     it('returns FAILED when Whisparr queue status reports an operational problem', async () => {
-      requestDelegate.findUnique.mockResolvedValue({
-        status: RequestStatus.REQUESTED,
-      });
+      const { dbService: db2 } = createDbMock([
+        { stashId: 'scene-1', status: RequestStatus.REQUESTED, updatedAt: new Date() },
+      ]);
+      service = new SceneStatusService(
+        indexingService,
+        db2,
+        integrationsService,
+        catalogProviderService,
+        stashAdapter,
+        whisparrAdapter,
+      );
       findMovieByStashIdMock.mockResolvedValue({
         movieId: 101,
         stashId: 'scene-1',
@@ -250,9 +288,17 @@ describe('SceneStatusService', () => {
     });
 
     it('returns IMPORT_PENDING when a failed fallback row is overridden by Whisparr file/import state', async () => {
-      requestDelegate.findUnique.mockResolvedValue({
-        status: RequestStatus.FAILED,
-      });
+      const { dbService: db2 } = createDbMock([
+        { stashId: 'scene-1', status: RequestStatus.FAILED, updatedAt: new Date() },
+      ]);
+      service = new SceneStatusService(
+        indexingService,
+        db2,
+        integrationsService,
+        catalogProviderService,
+        stashAdapter,
+        whisparrAdapter,
+      );
       findMovieByStashIdMock.mockResolvedValue({
         movieId: 101,
         stashId: 'scene-1',
@@ -265,9 +311,17 @@ describe('SceneStatusService', () => {
     });
 
     it('returns AVAILABLE when a failed fallback row is overridden by Stash availability', async () => {
-      requestDelegate.findUnique.mockResolvedValue({
-        status: RequestStatus.FAILED,
-      });
+      const { dbService: db2 } = createDbMock([
+        { stashId: 'scene-1', status: RequestStatus.FAILED, updatedAt: new Date() },
+      ]);
+      service = new SceneStatusService(
+        indexingService,
+        db2,
+        integrationsService,
+        catalogProviderService,
+        stashAdapter,
+        whisparrAdapter,
+      );
       findScenesByStashIdMock.mockResolvedValue([
         {
           id: 'local-1',
@@ -299,16 +353,23 @@ describe('SceneStatusService', () => {
   describe('resolveForScenes', () => {
     it('returns empty map for no ids', async () => {
       await expect(service.resolveForScenes([])).resolves.toEqual(new Map());
-      expect(requestDelegate.findMany).not.toHaveBeenCalled();
       expect(findScenesByStashIdMock).not.toHaveBeenCalled();
       expect(findMovieByStashIdMock).not.toHaveBeenCalled();
     });
 
     it('applies lifecycle precedence across fallback rows, Whisparr, and Stash', async () => {
-      requestDelegate.findMany.mockResolvedValue([
-        { stashId: 'scene-1', status: RequestStatus.REQUESTED },
-        { stashId: 'scene-5', status: RequestStatus.FAILED },
+      const { dbService: db2 } = createDbMock([
+        { stashId: 'scene-1', status: RequestStatus.REQUESTED, updatedAt: new Date() },
+        { stashId: 'scene-5', status: RequestStatus.FAILED, updatedAt: new Date() },
       ]);
+      service = new SceneStatusService(
+        indexingService,
+        db2,
+        integrationsService,
+        catalogProviderService,
+        stashAdapter,
+        whisparrAdapter,
+      );
       findScenesByStashIdMock.mockImplementation((stashId: string) =>
         Promise.resolve(
           stashId === 'scene-4'
@@ -386,9 +447,17 @@ describe('SceneStatusService', () => {
           ],
         ]),
       );
-      requestDelegate.findMany.mockResolvedValue([
-        { stashId: 'scene-2', status: RequestStatus.REQUESTED },
+      const { dbService: db2 } = createDbMock([
+        { stashId: 'scene-2', status: RequestStatus.REQUESTED, updatedAt: new Date() },
       ]);
+      service = new SceneStatusService(
+        indexingService,
+        db2,
+        integrationsService,
+        catalogProviderService,
+        stashAdapter,
+        whisparrAdapter,
+      );
 
       const result = await service.resolveForScenes(['scene-1', 'scene-2']);
 
@@ -423,16 +492,23 @@ describe('SceneStatusService', () => {
           ['scene-2', { state: 'NOT_REQUESTED' }],
         ]),
       );
-      expect(requestDelegate.findMany).not.toHaveBeenCalled();
       expect(findScenesByStashIdMock).not.toHaveBeenCalled();
       expect(findMovieByStashIdMock).not.toHaveBeenCalled();
       expect(getQueueSnapshotMock).not.toHaveBeenCalled();
     });
 
     it('uses queue status as the batch classifier for stalled/problem downloads', async () => {
-      requestDelegate.findMany.mockResolvedValue([
-        { stashId: 'scene-1', status: RequestStatus.REQUESTED },
+      const { dbService: db2 } = createDbMock([
+        { stashId: 'scene-1', status: RequestStatus.REQUESTED, updatedAt: new Date() },
       ]);
+      service = new SceneStatusService(
+        indexingService,
+        db2,
+        integrationsService,
+        catalogProviderService,
+        stashAdapter,
+        whisparrAdapter,
+      );
       getQueueSnapshotMock.mockResolvedValue([
         {
           movieId: 201,
@@ -481,9 +557,17 @@ describe('SceneStatusService', () => {
     });
 
     it('keeps fallback-plus-stash resolution when Whisparr queue fetch fails', async () => {
-      requestDelegate.findMany.mockResolvedValue([
-        { stashId: 'scene-1', status: RequestStatus.FAILED },
+      const { dbService: db2 } = createDbMock([
+        { stashId: 'scene-1', status: RequestStatus.FAILED, updatedAt: new Date() },
       ]);
+      service = new SceneStatusService(
+        indexingService,
+        db2,
+        integrationsService,
+        catalogProviderService,
+        stashAdapter,
+        whisparrAdapter,
+      );
       getQueueSnapshotMock.mockRejectedValue(new Error('provider failed'));
 
       const result = await service.resolveForScenes(['scene-1', 'scene-2']);

@@ -1,7 +1,7 @@
 import {
   RuntimeHealthServiceKey,
   RuntimeHealthStatus,
-} from '@prisma/client';
+} from '../db/schema';
 
 export interface RuntimeHealthServiceSummary {
   service: RuntimeHealthServiceKey;

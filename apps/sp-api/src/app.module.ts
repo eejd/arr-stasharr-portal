@@ -9,7 +9,7 @@ import { IndexingModule } from './indexing/indexing.module';
 import { IntegrationsModule } from './integrations/integrations.module';
 import { LibraryModule } from './library/library.module';
 import { MediaModule } from './media/media.module';
-import { PrismaModule } from './prisma/prisma.module';
+import { DbModule } from './db/db.module';
 import { PerformersModule } from './performers/performers.module';
 import { RequestsModule } from './requests/requests.module';
 import { RuntimeHealthModule } from './runtime-health/runtime-health.module';
@@ -24,7 +24,7 @@ import { StudiosModule } from './studios/studios.module';
       envFilePath: ['.env', '../../.env'],
     }),
     ScheduleModule.forRoot(),
-    PrismaModule,
+    DbModule,
     AuthModule,
     HealthModule,
     RuntimeHealthModule,

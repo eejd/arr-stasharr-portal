@@ -1,6 +1,5 @@
 import { Module } from '@nestjs/common';
 import { APP_GUARD, Reflector } from '@nestjs/core';
-import { PrismaModule } from '../prisma/prisma.module';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { AdminSessionGuard } from './admin-session.guard';
@@ -8,7 +7,7 @@ import { LoginAttemptService } from './login-attempt.service';
 import { SessionCookieService } from './session-cookie.service';
 
 @Module({
-  imports: [PrismaModule],
+  imports: [],
   controllers: [AuthController],
   providers: [
     AuthService,
